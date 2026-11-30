@@ -7,7 +7,8 @@ library on a CUDA / ROCm GPU. A working bitsandbytes is never shadowed.
 
 The stand-in is found by a meta path finder that also serves its distribution metadata, so
 transformers', accelerate's and PEFT's availability and version checks pass and pre-quantized
-bnb-4bit checkpoints load through their usual code paths. NF4 runs on Unsloth's Triton kernels.
+bnb-4bit checkpoints load through their usual code paths. NF4 runs on Unsloth's Triton kernels
+(on CUDA / ROCm; on an Ascend NPU the stand-in's pure-torch path is used).
 
 UNSLOTH_BNB_SHIM: unset / "auto" as above, "0" never, "1" always (even over a working install).
 UNSLOTH_BNB_SHIM_CACHE=0: probe an installed bitsandbytes every run instead of reusing an earlier run's
@@ -100,9 +101,32 @@ def _purge():
 
 
 def _has_gpu():
+    """True when a GPU-like accelerator the stand-in serves is present: a CUDA / ROCm GPU, or an
+    Ascend NPU. On the NPU the NF4 / 8-bit kernels fall back to pure torch (the Triton ones issue
+    NVIDIA PTX), but 4-bit checkpoints still need `bitsandbytes` importable (the loaders import
+    Linear4bit), so auto mode installs the stand-in there too."""
     try:
         import torch
-        return bool(torch.cuda.is_available())
+        if bool(torch.cuda.is_available()):
+            return True
+        # Ascend NPU via torch_npu. Guarded like device_type.npu_is_available: only torch_npu >=
+        # 2.5.1 autoloads the namespace and an unguarded probe raises without a driver.
+        npu = getattr(torch, "npu", None)
+        if npu is None:
+            import importlib.util
+            if importlib.util.find_spec("torch_npu") is None:
+                return False
+            try:
+                import torch_npu  # noqa: F401
+            except Exception:
+                return False
+            npu = getattr(torch, "npu", None)
+            if npu is None:
+                return False
+        try:
+            return bool(npu.is_available())
+        except Exception:
+            return False
     except Exception:
         return False
 
@@ -357,7 +381,8 @@ def install():
         return False
     real = loaded is not None or _real_installed()
     if mode == "auto" and not _has_gpu():
-        # Its kernels need a CUDA / ROCm GPU; elsewhere nothing would use 4-bit anyway.
+        # Its kernels need a CUDA / ROCm GPU (or an Ascend NPU, where they fall back to torch);
+        # elsewhere nothing would use 4-bit anyway.
         return False
     if mode == "auto" and real:
         if not _real_unusable():

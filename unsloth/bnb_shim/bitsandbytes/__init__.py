@@ -24,5 +24,9 @@ features = {"multi_backend"}
 supported_torch_devices = {"cpu", "cuda"}
 if hasattr(torch, "xpu"):
     supported_torch_devices.add("xpu")
+# Ascend NPU (torch_npu): the stand-in's 4-bit / 8-bit data path falls back to pure torch there,
+# which is device agnostic, so the package is usable on an NPU host.
+if hasattr(torch, "npu") and hasattr(torch.npu, "is_available"):
+    supported_torch_devices.add("npu")
 
 __all__ = ["MatMul4Bit", "functional", "matmul_4bit", "modules", "nn", "optim", "utils"]
