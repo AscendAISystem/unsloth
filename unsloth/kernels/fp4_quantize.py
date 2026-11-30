@@ -23,6 +23,7 @@ __all__ = [
     "nvfp4_quantize_weight",
     "mxfp4_quantize_weight",
     "fp4_quantize_weight",
+    "fp4_quantize_solution",
 ]
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -36,6 +37,45 @@ _E4M3_POW2_SPAN = 17
 _ROW_CHUNK = 4096  # rows quantized per step: bounds the fp32 temporaries to a few times one chunk
 # Largest finite power of two in fp32: a global scale above it is inf, and 0 * inf decodes all-zero blocks to NaN.
 _FP32_POW2_MAX = 2.0**127
+
+
+class _FP4QuantizeSolution:
+    """Handle returned by ``fp4_quantize_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<fp4_quantize_solution {self.name}>"
+
+
+def fp4_quantize_solution(device = None):
+    """Device solution selector for the FP4 / MXFP4 weight quantization (R-18).
+
+    Ascend NPU resolves to ``npu_fp4_quantize``: the same NVFP4/MXFP4 arithmetic with the e4m3
+    block scales stored as fp32 (Ascend has no float8 dtype; the e4m3 grid rounding is preserved
+    via a CPU roundtrip of the small scale tensors). Every other backend keeps the float8 scales
+    (G5). R-19 / R-26 (NVIDIA Blackwell NVFP4 QAT / linear) degrade to MXFP4 / bf16 on NPU.
+    """
+    dev_type = torch.device(device).type if device is not None else (
+        torch.device("npu").type if torch.npu.is_available() else "cuda"
+    )
+    if dev_type == "npu":
+        return _FP4QuantizeSolution("npu_fp4_quantize")
+    return _FP4QuantizeSolution("cuda_fp4_quantize")
+
+
+def _e4m3_roundtrip(x):
+    """Round fp32 values to the nearest E4M3FN grid, returned as fp32. Ascend NPU has no float8
+    dtype, so the (small) scale tensors round-trip through CPU's float8_e4m3fn to keep the exact
+    same block scales the CUDA path would produce (R-18)."""
+    if x.dtype == torch.float8_e4m3fn:
+        return x
+    if x.device.type == "npu":
+        return x.detach().float().cpu().to(torch.float8_e4m3fn).float().to(x.device)
+    return x.to(torch.float8_e4m3fn)
 
 NVFP4_WEIGHT_QUANT_ENV = (
     "UNSLOTH_NVFP4_WEIGHT_QUANT"  # same name and values as unsloth_zoo / Studio
@@ -183,6 +223,39 @@ def _raise_clipping_exponents_(w, bmax, e):
 
 
 @torch.no_grad()
+def _nvfp4_quantize_weight_npu(weight, N, K, g, method):
+    """NVFP4 weight quantization mirroring nvfp4_quantize_weight but keeping the e4m3 block scales
+    as fp32 (Ascend NPU has no float8 dtype); the e4m3 grid rounding is preserved by _e4m3_roundtrip."""
+    packed = torch.empty((N, K // 2), dtype = torch.uint8, device = weight.device)
+    scales = torch.empty((N, K // NVFP4_GROUP), dtype = torch.float32, device = weight.device)
+    for r0 in range(0, N, _ROW_CHUNK):
+        r1 = min(N, r0 + _ROW_CHUNK)
+        blocks = weight[r0:r1].to(torch.float32).view(r1 - r0, K // NVFP4_GROUP, NVFP4_GROUP)
+        bmax = blocks.abs().amax(dim = -1)
+        if method == "max6":
+            s = _e4m3_roundtrip((bmax / _E2M1_MAX * g).clamp(max = _E4M3_MAX))
+            decode = s / g
+            q = _round_e2m1(
+                torch.where(
+                    decode[..., None] > 0, blocks / decode[..., None], torch.zeros_like(blocks)
+                )
+            )
+        else:
+            s6 = _e4m3_roundtrip((bmax / _E2M1_MAX * g).clamp(max = _E4M3_MAX))
+            s4 = _e4m3_roundtrip((bmax / 4.0 * g).clamp(max = _E4M3_MAX))
+            ax = blocks.abs()
+            err6 = _block_error(ax, s6 / g)
+            err4 = _block_error(ax, s4 / g)
+            s = torch.where(err4 < err6, s4, s6)
+            q = _codes_at(blocks, s / g)
+            del ax, err6, err4
+        packed[r0:r1] = _pack_nibbles(q.reshape(r1 - r0, K))
+        scales[r0:r1] = s
+        del blocks, bmax, q, s
+    return packed, scales, g.reshape(1)
+
+
+@torch.no_grad()
 def nvfp4_quantize_weight(weight, method = None):
     """NVFP4 of an (N, K) weight: one fp32 global scale (`top * 6 / amax`), e4m3 scale per 16, E2M1 codes."""
     _check_weight(weight, NVFP4_GROUP)
@@ -193,6 +266,8 @@ def nvfp4_quantize_weight(weight, method = None):
     g = torch.where(amax > 0, (top * _E2M1_MAX) / amax, torch.ones_like(amax))
     # amax below ~1e-35 would need a global scale past fp32: cap it (the block scales come out smaller).
     g = g.clamp(max = _FP32_POW2_MAX)
+    if weight.device.type == "npu":
+        return _nvfp4_quantize_weight_npu(weight, N, K, g, method)
     packed = torch.empty((N, K // 2), dtype = torch.uint8, device = weight.device)
     scales = torch.empty((N, K // NVFP4_GROUP), dtype = torch.float8_e4m3fn, device = weight.device)
     for r0 in range(0, N, _ROW_CHUNK):
@@ -239,7 +314,8 @@ def mxfp4_quantize_weight(weight, method = None):
     shift = 8 - e_max  # the largest block scale lands on 2^8
     # 2^shift must be a finite fp32 global scale (e_max >= -119); tinier tensors take the bfloat16 scales.
     if e_max - e_min <= _E4M3_POW2_SPAN and shift <= 127:
-        scale = torch.exp2((exps + shift).to(torch.float32)).to(torch.float8_e4m3fn)
+        # NPU: fp32 (e4m3 grid preserved by the roundtrip); CUDA/ROCm keep the float8_e4m3fn scale.
+        scale = _e4m3_roundtrip(torch.exp2((exps + shift).to(torch.float32)))
         global_scale = torch.tensor([2.0**shift], dtype = torch.float32, device = weight.device)
     else:
         scale = torch.exp2(exps.to(torch.float32)).to(torch.bfloat16)

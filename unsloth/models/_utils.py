@@ -11218,11 +11218,34 @@ def _register_nvfp4_qat_linear_v1(forward_v2, backward_v2, forward_schema):
     return forward
 
 
+def _nvfp4_qat_linear_degraded(
+    self,
+    x,
+    weight_tensor = None,
+):
+    """R-19 / R-26 NPU degradation (also UNSLOTH_DISABLE_NVFP4=1): emulate the NVFP4 QAT forward
+    with the torch FP4 roundtrip (nvfp4_quantize_weight -> nvfp4_dequantize) followed by a plain
+    linear in the compute dtype. NVIDIA Blackwell's private NVFP4 format has no Ascend kernel; the
+    base is frozen (as QAT keeps it), so no straight-through estimator is needed for the base, and
+    LoRA gradients flow through their own rank terms. The GPU custom-op branch is preserved (G5)."""
+    weight = self.weight if weight_tensor is None else weight_tensor
+    from unsloth.kernels.fp4_quantize import nvfp4_quantize_weight
+    from unsloth.kernels.nvfp4 import nvfp4_dequantize
+
+    packed, scale, gscale = nvfp4_quantize_weight(weight.detach())
+    wq = nvfp4_dequantize(packed, scale, gscale, weight.dtype)
+    return torch.nn.functional.linear(x, wq, self.bias)
+
+
 def _nvfp4_qat_linear(
     self,
     x,
     weight_tensor = None,
 ):
+    if os.environ.get("UNSLOTH_DISABLE_NVFP4", "0") == "1" or x.device.type == "npu":
+        # Ascend NPU (R-19/R-26, user 20261130 拍板): NVFP4 QAT degrades to the torch FP4 roundtrip
+        # + bf16 linear. The switch also lets GPU users opt out. Custom-op branch below is preserved.
+        return _nvfp4_qat_linear_degraded(self, x, weight_tensor)
     from torchao.prototype.qat import NVFP4FakeQuantizedLinear
 
     act, weight = self.activation_config, self.weight_config

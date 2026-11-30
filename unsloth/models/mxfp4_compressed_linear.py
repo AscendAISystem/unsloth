@@ -40,6 +40,34 @@ __all__ = [
 MXFP4_KEEP_PACKED_ENV = "UNSLOTH_MXFP4_KEEP_PACKED"
 MXFP4_FORMAT = "mxfp4-pack-quantized"
 
+
+class _Mxfp4Solution:
+    """Handle returned by ``mxfp4_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<mxfp4_solution {self.name}>"
+
+
+def mxfp4_solution(device = None):
+    """Device solution selector for the MXFP4 packed matmul family (R-18).
+
+    Ascend NPU resolves to ``npu_mx_quant``: the packed E2M1 weight is dequantized with the pure
+    torch ``_dequantize_torch`` (E8M0 / bf16 scales) and multiplied with a plain linear, skipping
+    the CUDA fused / zoo kernels (which have no Ascend equivalent; performance-degraded). Every
+    other backend keeps the fused path (G5).
+    """
+    dev_type = torch.device(device).type if device is not None else (
+        torch.device("npu").type if torch.npu.is_available() else "cuda"
+    )
+    if dev_type == "npu":
+        return _Mxfp4Solution("npu_mx_quant")
+    return _Mxfp4Solution("cuda_mxfp4_fused")
+
 try:
     from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize as _zoo_mxfp4_dequantize
 except Exception:
@@ -112,6 +140,11 @@ def dequantize_mxfp4_packed(
     ``out``: a contiguous ``[out, in]`` buffer to decode into."""
     out_features, half = packed.shape
     blocks = packed.view(out_features, half // 16, 16)
+    if packed.device.type == "npu":
+        # Ascend NPU (R-18): the zoo fused dequant kernel has no Ascend equivalent; use the pure
+        # torch E2M1 + ldexp path (performance-degraded). CUDA/ROCm keep the zoo kernel (G5).
+        weight = _dequantize_torch(blocks, scale, dtype)
+        return weight if out is None else out.copy_(weight)
     if _zoo_mxfp4_dequantize is not None and dtype in (torch.bfloat16, torch.float16):
         if out is None:
             return _zoo_mxfp4_dequantize(blocks, scale, dtype = dtype)
@@ -155,6 +188,13 @@ def mxfp4_packed_matmul(
 
 def _mxfp4_packed_matmul(x, packed, scale, transpose, out, bias):
     rows = x.numel() // x.shape[-1] if x.shape[-1] else 0
+    if x.device.type == "npu":
+        # Ascend NPU (R-18): no fused / zoo MXFP4 GEMM -> dequant (torch) + linear combination.
+        # The CUDA fused kernel / bounded-dense paths below are left untouched (G5).
+        weight = dequantize_mxfp4_packed(packed, scale, x.dtype)
+        if transpose:
+            return torch.matmul(x, weight, out = out)
+        return _linear(x, weight, out, bias)
     # dX (transpose) stays on decode + cuBLAS: the fused kernel only wins it for a few wide shapes.
     if _zoo_mxfp4_matmul is not None and rows <= _FUSED_MAX_ROWS and x.is_cuda:
         fused = mxfp4_gemm_available(x.device, x.dtype)

@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from ..rocm_build import is_rocm_torch as _is_rocm_torch
+from ..device_type import DEVICE_TYPE
 
 from .fp8 import _fp8_triton_device_context, _is_transposed_view, _opaque_under_compile
 
@@ -19,6 +20,7 @@ __all__ = [
     "nvfp4_dequantize",
     "NVFP4Linear_matmul",
     "nvfp4_linear",
+    "nvfp4_linear_solution",
 ]
 
 NVFP4_GROUP_SIZE = 16
@@ -753,3 +755,29 @@ def nvfp4_linear(
     bias = None,
 ):
     return NVFP4Linear_matmul.apply(X, packed, scale, global_scale, bias)
+
+
+class _NVFP4Solution:
+    """Handle returned by ``nvfp4_linear_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<nvfp4_solution {self.name}>"
+
+
+def nvfp4_linear_solution(device = None):
+    """Device solution selector for the NVFP4 linear family (R-26).
+
+    Ascend NPU resolves to ``npu_nvfp4_bf16_degrade``: NVIDIA Blackwell's private NVFP4 format has no
+    Ascend kernel, so the packed E2M1 weight is dequantized to bf16 (``_nvfp4_dequantize_torch``)
+    and multiplied with a plain matmul (the dense W4A16 degrade path). Every other backend keeps
+    the fused Triton matmul (G5). R-19 NVFP4 QAT degrades the same way (see models/_utils.py).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _NVFP4Solution("npu_nvfp4_bf16_degrade")
+    return _NVFP4Solution("cuda_nvfp4_fused")
