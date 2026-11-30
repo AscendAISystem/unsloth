@@ -13,6 +13,7 @@ import functools
 import triton
 import triton.language as tl
 import torch
+import torch.nn.functional as F
 from .utils import (
     calculate_settings,
     MAX_FUSED_SIZE,
@@ -552,12 +553,24 @@ def fast_cross_entropy_loss(
     assert labels.shape == (batch, seq_len)
 
     device = logits.device
-    loss = Fast_CrossEntropyLoss.apply(
-        logits.reshape(batch * seq_len, d),
-        labels.reshape(-1),
-        logit_softcapping,
-        logit_scaling,
-    )
+    if device.type == "npu":
+        # R-32: 调用点设备分派 — 挂 F.cross_entropy（L4 loss cross_entropy 命中）。与 Triton kernel
+        # 相同顺序的 logit transforms（先 scaling 后 softcapping），ignore_index=-100 掩码一致；
+        # F.cross_entropy 可微分，反传梯度自动贯通。GPU/CPU 分支保留 Triton（G5）。
+        logits2d = logits.reshape(batch * seq_len, d)
+        labels1d = labels.reshape(-1)
+        if logit_scaling != 0:
+            logits2d = logits2d * logit_scaling
+        if logit_softcapping != 0:
+            logits2d = logit_softcapping * torch.tanh(logits2d / logit_softcapping)
+        loss = F.cross_entropy(logits2d, labels1d, reduction = "none", ignore_index = -100)
+    else:
+        loss = Fast_CrossEntropyLoss.apply(
+            logits.reshape(batch * seq_len, d),
+            labels.reshape(-1),
+            logit_softcapping,
+            logit_scaling,
+        )
     if n_items is None:
         n_items = torch.count_nonzero(labels != -100)
     if torch.is_tensor(n_items):
