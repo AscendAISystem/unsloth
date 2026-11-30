@@ -40,6 +40,18 @@ import types
 _UNSLOTH_LOGGING_ON = ("1", "True", "true")
 
 
+def _npu_available():
+    """True when this process can use an Ascend NPU (torch.npu usable). The monkey-patch layer
+    (R-40) conditions CUDA-only fixes on CUDA; this is the portable NPU probe they use to skip
+    on Ascend hosts while keeping the CUDA branches for GPU hosts (G5)."""
+    try:
+        import torch
+        npu = getattr(torch, "npu", None)
+        return npu is not None and bool(npu.is_available())
+    except Exception:
+        return False
+
+
 def unsloth_logging_enabled():
     """UNSLOTH_ENABLE_LOGGING read now (the module constant below is read once at import)."""
     return os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") in _UNSLOTH_LOGGING_ON
@@ -139,6 +151,9 @@ def suppress_cuda_printf():
             import torch
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
+            elif _npu_available():
+                # Ascend NPU: flush device-side printf from the NPU too (R-40 conditioning).
+                torch.npu.synchronize()
         except Exception:
             pass
         if _libc is not None:
