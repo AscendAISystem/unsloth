@@ -177,7 +177,21 @@ from importlib.metadata import version as importlib_version
 from importlib.metadata import PackageNotFoundError
 
 
+def _is_ascend_host():
+    """True when the machine exposes Ascend NPU devices (/dev/davinci*), so no nvidia-smi exists."""
+    try:
+        import glob
+
+        return bool(glob.glob("/dev/davinci[0-9]*"))
+    except Exception:
+        return False
+
+
 def _nvidia_smi_gpu_name():
+    if _is_ascend_host():
+        # Ascend NPU hosts expose /dev/davinci* and have no nvidia-smi: skip the probe (R-38),
+        # so the GPU-mismatch hint never fires on an NPU-only box.
+        return None
     try:
         smi = subprocess.run(
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -278,6 +292,18 @@ except ModuleNotFoundError:
     )
 except:
     raise
+
+# ── Ascend NPU device visibility mapping (C04) ─────────────────────────────
+# torch_npu fixes device visibility when its context is first created (the transfer_to_npu import
+# below does that), so map CUDA_VISIBLE_DEVICES -> ASCEND_RT_VISIBLE_DEVICES BEFORE it, letting
+# scripts that pin cards with the CUDA env var work unchanged on NPU hosts. An explicit
+# ASCEND_RT_VISIBLE_DEVICES always wins. UNSLOTH_FORCE_GPU_PATH keeps its default 0 here (C05).
+if (
+    os.environ.get("ASCEND_RT_VISIBLE_DEVICES") is None
+    and os.environ.get("CUDA_VISIBLE_DEVICES") is not None
+    and importlib.util.find_spec("torch_npu") is not None
+):
+    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
 
 # ── Ascend NPU global API overlay ───────────────────────────────────────────
 # On an Ascend host, `torch_npu.contrib.transfer_to_npu` globally remaps
@@ -391,7 +417,10 @@ try:
     )
 except NotImplementedError as device_type_error:
     _reraise_device_type_error_with_gpu_hint(device_type_error)
-del _reraise_device_type_error_with_gpu_hint, _nvidia_smi_gpu_name
+del _reraise_device_type_error_with_gpu_hint
+# NOTE: `_nvidia_smi_gpu_name` is deliberately kept in the module namespace (not deleted like the
+# hint helper) so downstream probes / tests can import it; it is Ascend-aware (R-38) and no-ops
+# on NPU hosts.
 
 from .import_fixes import (
     fix_transformers5_bare_annotation_configs,
