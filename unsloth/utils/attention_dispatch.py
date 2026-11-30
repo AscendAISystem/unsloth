@@ -1945,6 +1945,21 @@ def _run_attention(
         return _prepared_packed_attention(config, context, Q, K, V)
 
     backend = config.backend
+    # Ascend NPU (R-41/R-42): FlashAttention / xformers ship no NPU kernels, so any flash /
+    # xformers backend routes to SDPA on NPU. CUDA / ROCm flash / xformers branches below are
+    # preserved (G5); only an NPU device is rerouted.
+    if backend in (FLASH_DENSE, FLASH_VARLEN, XFORMERS) and (
+        DEVICE_TYPE == "npu" or Q.device.type == "npu"
+    ):
+        # SDPA cannot apply logit softcapping; a softcapped model must use its manual
+        # softcapping path (e.g. Gemma 2 slow_attention_softcapping), not silently drop it.
+        if _configured_softcap(config):
+            raise RuntimeError(
+                "Unsloth: This model softcaps attention logits, which needs Flash Attention, "
+                "but Flash Attention has no Ascend NPU kernels. Route it through the manual "
+                "softcapping attention path (e.g. Gemma 2 slow_attention_softcapping) on NPU."
+            )
+        backend = SDPA
     if backend == FLASH_VARLEN and context.seq_info is None:
         backend = FLASH_DENSE if HAS_FLASH_ATTENTION else SDPA
     xformers_fp32_unsupported = _xformers_rejects_fp32(Q.device)

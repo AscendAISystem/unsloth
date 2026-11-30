@@ -5053,6 +5053,10 @@ try:
 except:
     pass
 try:
+    # Ascend NPU (R-42): xformers is CUDA-only with no NPU wheels; treat it as not
+    # installed so attention falls back to SDPA. CUDA / ROCm keep the import below (G5).
+    if DEVICE_TYPE == "npu":
+        raise ModuleNotFoundError("xformers is CUDA-only; not available on Ascend NPU")
     from xformers import __version__ as xformers_version
 
     # Xformers <= 0.0.32.post2 dispatches FA3 wrongly on Blackwell/RTX 50x: `capability >= (9, 0)` matches SM 10.0/11.0/12.0 and runs sm_90a kernels on non-Hopper GPUs (CUDA error in flash_fwd_launch_template.h:188). Fixed in 0.0.33 with `<= (9, 0)`; see facebookresearch/xformers#1329. is_available() as well as DEVICE_TYPE: a CUDA-built torch on a driverless host keeps DEVICE_TYPE at "cuda" and get_device_capability() would raise out of _lazy_init().

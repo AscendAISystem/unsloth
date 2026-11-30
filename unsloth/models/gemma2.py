@@ -74,7 +74,10 @@ except:
     Gemma2SdpaAttention = Gemma2Attention
     Gemma2FlashAttention2 = Gemma2Attention
 
-if HAS_FLASH_ATTENTION_SOFTCAPPING:
+# Ascend NPU (R-41/R-42): flash-attn has no NPU kernels; the manual softcapping path
+# (slow_attention_softcapping / slow_inference_attention_softcapping) is the NPU route,
+# so the flash import and flash softcap route below are skipped on NPU (G5 keeps CUDA).
+if HAS_FLASH_ATTENTION_SOFTCAPPING and DEVICE_TYPE != "npu":
     from flash_attn import flash_attn_func
 
 # softcap, window_size and cache_leftpad all exist from flash-attn 2.6.3, the HAS_FLASH_ATTENTION_SOFTCAPPING floor.
@@ -203,7 +206,7 @@ def Gemma2Attention_fast_forward(
         else isinstance(causal_mask, bool) and causal_mask is True
     )
 
-    use_flash = HAS_FLASH_ATTENTION_SOFTCAPPING and attention_mask is None
+    use_flash = HAS_FLASH_ATTENTION_SOFTCAPPING and DEVICE_TYPE != "npu" and attention_mask is None
 
     if use_flash:
         window = (-1, -1)
