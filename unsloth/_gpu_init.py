@@ -714,6 +714,12 @@ elif DEVICE_TYPE == "npu":
     # No arm left the name unbound, so consumers fell back to their own False.
     SUPPORTS_BFLOAT16 = torch.npu.is_bf16_supported()
 
+
+def is_bf16_supported() -> bool:
+    """Process-wide bf16 answer. On Ascend NPU the route is torch.npu.is_bf16_supported (A05):
+    CUDA's torch.cuda.is_bf16_supported is not re-bound there, so this name is the portable probe."""
+    return bool(SUPPORTS_BFLOAT16)
+
 # gfx101x: Triton buffer-op kernels silently write nothing; must be set before the first compile.
 if DEVICE_TYPE == "hip" and any(arch_lacks_buffer_ops(arch) for arch in hip_visible_archs()):
     apply_gfx101x_triton_workaround()

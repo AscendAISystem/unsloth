@@ -192,6 +192,9 @@ else:
 def hip_visible_archs():
     """Guarded per device: one unreadable device must not discard the archs beside it, or a
     gfx10 keeps bf16 and dies in Triton (#7922). Only an unreadable count returns []."""
+    if DEVICE_TYPE == "npu":
+        # Ascend NPU has no gcnArchName semantics: empty placeholder (R-39).
+        return []
     try:
         count = torch.cuda.device_count()
     except Exception:
@@ -209,6 +212,9 @@ def cuda_visible_capabilities(with_index = False):
     """(major, minor) of every visible CUDA device, guarded per device like hip_visible_archs:
     process-wide gates (bf16, compile) must hold on the weakest card layers may land on.
     with_index yields (device_index, (major, minor)), since unreadable cards are skipped."""
+    if DEVICE_TYPE == "npu":
+        # Ascend NPU has no CUDA capability (major/minor) semantics (R-39): placeholder [].
+        return []
     try:
         count = torch.cuda.device_count()
     except Exception:
@@ -225,6 +231,8 @@ def cuda_visible_capabilities(with_index = False):
 
 def cuda_gate_capabilities():
     """Process-wide gate: all readable cards and current device if readable, never less strict."""
+    if DEVICE_TYPE == "npu":
+        return []
     caps = cuda_visible_capabilities()
     if caps:
         return caps
@@ -238,6 +246,9 @@ def cuda_current_capability():
     """(major, minor) of the current CUDA device, or None when it cannot be read. bf16 and the
     compile switches answer for it, as torch does: an idle older card beside it changes nothing,
     and a load that places layers on one is checked after loading."""
+    if DEVICE_TYPE == "npu":
+        # Ascend NPU has no (major, minor) capability: None placeholder (R-39).
+        return None
     try:
         return tuple(torch.cuda.get_device_capability())
     except Exception:
@@ -258,6 +269,8 @@ def cuda_bf16_capability():
     process: the current device, as torch answers. A distributed launch: the weakest visible card,
     as before, since every rank must pick the same dtype and a rank's own card is not current yet
     at import (a rank later moved onto an older card would otherwise keep Dynamo on)."""
+    if DEVICE_TYPE == "npu":
+        return None
     if distributed_launch():
         caps = cuda_gate_capabilities()
         return min(caps) if caps else None
@@ -266,6 +279,9 @@ def cuda_bf16_capability():
 
 def hip_current_arch():
     """gcnArchName of the current HIP device, or "" when it cannot be read."""
+    if DEVICE_TYPE == "npu":
+        # Ascend NPU has no gcnArchName attribute: "" placeholder (R-39 / A05).
+        return ""
     try:
         return str(
             getattr(

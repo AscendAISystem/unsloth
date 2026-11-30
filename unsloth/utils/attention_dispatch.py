@@ -103,6 +103,10 @@ def _xformers_disabled_for_capability(
 
 
 # FlashAttention always wins in select_attention_backend, so skip the probe when installed.
+# Ascend NPU (A04): torch.cuda.get_device_capability returns None there (no major/minor
+# semantics), so the xformers capability probe must not run; device.type == 'npu' guards it.
+if DEVICE_TYPE == "npu":
+    HAS_XFORMERS = False
 if HAS_XFORMERS and not HAS_FLASH_ATTENTION and torch.cuda.is_available():
     if _xformers_disabled_for_capability(torch.cuda.get_device_capability()):
         HAS_XFORMERS = False
@@ -113,6 +117,9 @@ if HAS_XFORMERS and not HAS_FLASH_ATTENTION and torch.cuda.is_available():
 _XFORMERS_FP32_UNSUPPORTED = (
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
 )
+if DEVICE_TYPE == "npu":
+    # NPU carries no CUDA capability: the sm100+ fp32 rejection gate reads False (A04).
+    _XFORMERS_FP32_UNSUPPORTED = False
 
 
 def scaled_dot_product_attention(*args, **kwargs):

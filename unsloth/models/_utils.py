@@ -646,6 +646,10 @@ def triton_runs_on_device(index = 0):
 def _flex_attention_gpu_is_supported():
     """False for NVIDIA cards below Ampere and ROCm cards this Triton cannot build for. XPU, MPS, CPU and an unreadable device are left alone, so this can only ever remove a path that was already broken."""
     try:
+        if DEVICE_TYPE == "npu":
+            # Ascend NPU exposes no CUDA capability (major/minor) semantics (A04): the gate reads
+            # False (placeholder), keeping flex off NPU where SDPA is the attention path.
+            return False
         if _is_hip_build():
             # Current card only: probing the others would open a HIP context on every visible GPU.
             return not torch.cuda.device_count() or triton_runs_on_device(
@@ -743,6 +747,9 @@ _FLEX_LARGE_HEAD_DIM_MIN_SHARED_MEMORY = 232448
 def _flex_kernels_fit_large_head_dim():
     """True when every CUDA device has the shared memory Inductor's default flex template needs."""
     try:
+        if DEVICE_TYPE == "npu":
+            # NPU device properties carry no shared_memory_per_block_optin (A05): placeholder False.
+            return False
         if getattr(torch.version, "hip", None):
             return False
         if not torch.cuda.is_available():
