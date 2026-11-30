@@ -408,6 +408,30 @@ def _eps(norm):
     return norm.variance_epsilon if hasattr(norm, "variance_epsilon") else norm.eps
 
 
+class _QKNormRoPESolution:
+    """Handle returned by ``qk_norm_rope_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<qk_norm_rope_solution {self.name}>"
+
+
+def qk_norm_rope_solution(device = None):
+    """Device solution selector for the QK-Norm + RoPE fused family.
+
+    Ascend NPU resolves to the rmsnorm+rope decomposition (R-03: both building blocks are
+    native on NPU); every other backend keeps the fused Triton kernel path.
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _QKNormRoPESolution("npu_rmsnorm_rope_combo")
+    return _QKNormRoPESolution("triton_qk_norm_rope")
+
+
 def _unfused(q_norm, k_norm, Q, K, cos, sin, position_ids):
     # reuse_grad as in the flag-off Qwen3 path: the norm output only feeds the RoPE kernel.
     Q = fast_rms_layernorm(q_norm, Q, reuse_grad = True).transpose(1, 2)
@@ -437,6 +461,9 @@ def fast_qk_norm_rope(
     batch, seq_len, _, head_dim = Q.shape
     cos2, sin2 = cos.squeeze(), sin.squeeze()
     position_ids = _batch_position_ids(position_ids, batch, seq_len)
+    if Q.device.type == "npu":
+        # Ascend NPU: decompose into rmsnorm + rope (R-03); both are native on NPU (W11/W12).
+        return _unfused(q_norm, k_norm, Q, K, cos, sin, position_ids)
     if (
         Wq.requires_grad
         or Wk.requires_grad

@@ -16,7 +16,7 @@ import weakref
 import triton
 import triton.language as tl
 import torch
-from ..device_type import DEVICE_COUNT, DEVICE_TYPE_TORCH
+from ..device_type import DEVICE_COUNT, DEVICE_TYPE, DEVICE_TYPE_TORCH
 from typing import Tuple
 from torch.fx.experimental.symbolic_shapes import is_concrete_int as _is_concrete_int
 from .utils import long_indexing, next_power_of_2, torch_gpu_device, torch_device_stream
@@ -888,11 +888,88 @@ DECODE_FUSED_ROPE = os.environ.get("UNSLOTH_DECODE_FUSED_ROPE", "1").strip().low
 )
 
 
+class _RoPESolution:
+    """Handle returned by ``rope_embedding_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<rope_solution {self.name}>"
+
+
+def rope_embedding_solution(device = None):
+    """Device solution selector for the RoPE family.
+
+    Ascend NPU resolves to ``npu_torch_rope`` (the exact torch rotary decomposition
+    ``x*cos + rotate_half(x)*sin``, R-02 deviation: the fused ``npu_apply_rotary_pos_emb`` is
+    inference-only and errors on training shapes, and ``npu_rotary_mul``'s fusion tiling hard
+    aborts on common (batch*heads, seq) shapes); every other backend keeps the Triton kernel path.
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _RoPESolution("npu_torch_rope")
+    return _RoPESolution("triton_rope")
+
+
+def _npu_cos_sin_broadcast(cos, sin, batch, seq_len, head_dim, dtype, rope_indices):
+    """cos / sin [positions, head_dim] -> per-(batch, seq) [b, 1, s, d] (or [1, 1, s, d]).
+
+    ``rope_indices``: explicit position ids (int) matching ``fast_rope_embedding``; None keeps
+    the first ``seq_len`` rows.
+    """
+    cos2, sin2 = cos.squeeze(), sin.squeeze()
+    cos2 = cos2.to(dtype = dtype)
+    sin2 = sin2.to(dtype = dtype)
+    if rope_indices is not None:
+        pos = rope_indices.reshape(-1).to(torch.long)
+        c = cos2.index_select(0, pos).reshape(batch, 1, seq_len, head_dim)
+        sn = sin2.index_select(0, pos).reshape(batch, 1, seq_len, head_dim)
+    else:
+        c = cos2[:seq_len].reshape(1, 1, seq_len, head_dim)
+        sn = sin2[:seq_len].reshape(1, 1, seq_len, head_dim)
+    return c, sn
+
+
+def _rotary_torch_npu(Q, c, sn):
+    """x*cos + rotate_half(x)*sin — exact Slow_RoPE_Embedding math, differentiable on NPU."""
+    half = Q.shape[-1] // 2
+    rh = torch.cat((-Q[..., half:], Q[..., :half]), dim = -1)
+    return Q * c + rh * sn
+
+
+def _fast_rope_embedding_npu(Q, K, cos, sin, rope_embedding_indices):
+    """RoPE on Ascend NPU via the exact torch decomposition (R-02 deviation: the fused
+    torch_npu rotary ops are inference-only / abort tiling on common shapes)."""
+    batch, _, seq_len, head_dim = Q.shape
+    c, sn = _npu_cos_sin_broadcast(
+        cos, sin, batch, seq_len, head_dim, Q.dtype, rope_embedding_indices
+    )
+    Q_out = _rotary_torch_npu(Q, c, sn)
+    K_out = _rotary_torch_npu(K, c, sn) if K is not None else None
+    return Q_out, K_out
+
+
+def _decode_rope_inplace_npu(Q, K, cos2, sin2, rope_ptr):
+    """In-place decode RoPE on Ascend NPU (one token: [b, h, 1, d]); cos2/sin2 [positions, d]."""
+    batch, _, seq_len, head_dim = Q.shape
+    pos = rope_ptr.to(torch.long).reshape(batch)
+    c = cos2.index_select(0, pos).to(Q.dtype).reshape(batch, 1, 1, head_dim)
+    sn = sin2.index_select(0, pos).to(Q.dtype).reshape(batch, 1, 1, head_dim)
+    Qc = _rotary_torch_npu(Q, c, sn)
+    Kc = _rotary_torch_npu(K, c, sn)
+    Q.copy_(Qc)
+    K.copy_(Kc)
+    return True
+
+
 def decode_rope_inplace(Q, K, cos, sin, position_ids):
     """Rotate decode Q, K in place; False (nothing written) where the kernel does not apply."""
     if not DECODE_FUSED_ROPE or torch.compiler.is_compiling():
         return False
-    if Q.device.type != "cuda" or K.device != Q.device or Q.dim() != 4 or K.dim() != 4:
+    if Q.device.type not in ("cuda", "npu") or K.device != Q.device or Q.dim() != 4 or K.dim() != 4:
         return False
     batch, _, seq_len, head_dim = Q.shape
     if (
@@ -921,6 +998,8 @@ def decode_rope_inplace(Q, K, cos, sin, position_ids):
         return False
     # The kernel indexes positions densely; an int32 last-column slice keeps its row stride.
     rope_ptr = position_ids.reshape(-1).to(dtype = torch.int32, device = Q.device).contiguous()
+    if Q.device.type == "npu":
+        return _decode_rope_inplace_npu(Q, K, cos2, sin2, rope_ptr)
     # No host drain: cross-device copies already order after Q's stream (a drain cost split decode ~40%).
     with torch_gpu_device(Q.device):
         _rope_qk(Q, K, Q, K, cos2, sin2, rope_ptr, True, False, _eager_kernel)
@@ -942,6 +1021,8 @@ def fast_rope_embedding(
     rope_embedding_indices = None,
 ):
     rope_embedding_indices = _batch_position_ids(rope_embedding_indices, Q.shape[0], Q.shape[2])
+    if Q.device.type == "npu":
+        return _fast_rope_embedding_npu(Q, K, cos, sin, rope_embedding_indices)
     if not torch.compiler.is_compiling():
         return _fast_rope_embedding_eager(Q, K, cos, sin, rope_embedding_indices)
     if (
