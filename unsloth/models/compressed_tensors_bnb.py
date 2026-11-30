@@ -510,8 +510,14 @@ def _scheme_for_module(ct_config, name: str, module: Optional[torch.nn.Module]):
 
 
 def _decompress_one_triton(scheme, packed, scale, shape, zero_point, g_idx, dtype):
-    """Exact Triton decode (bit-identical to compressed-tensors) for CUDA tensors; ``None`` otherwise."""
-    if packed.device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16, torch.float32):
+    """Exact Triton decode (bit-identical to compressed-tensors) for CUDA tensors, or the pure-torch
+    INT4 unpack + dequant (``unsloth/kernels/int4_packed.py`` NPU branch) on an Ascend NPU
+    (W19, R-50); ``None`` otherwise."""
+    if packed.device.type not in ("cuda", "npu") or dtype not in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
         return None
     weights = scheme.weights
     bits = int(weights.num_bits)
@@ -541,7 +547,7 @@ def _decompress_one_triton(scheme, packed, scale, shape, zero_point, g_idx, dtyp
     qs = Int4QuantState(
         scale,
         None if weights.symmetric else zero_point,
-        g_idx if g_idx is not None and g_idx.device.type == "cuda" and -1 not in g_idx else None,
+        g_idx if g_idx is not None and g_idx.device.type in ("cuda", "npu") and -1 not in g_idx else None,
         (rows, cols),
         bits,
         group,
