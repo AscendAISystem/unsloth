@@ -10,6 +10,105 @@ import torch
 import torch.nn.functional as F
 from torch.autograd.graph import saved_tensors_hooks
 
+from ..device_type import DEVICE_TYPE
+
+
+class _GDNSolution:
+    """Handle returned by ``gdn_chunk_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<gdn_solution {self.name}>"
+
+
+def _npu_available():
+    """Ascend NPU present and usable (R-15). ``torch.npu`` is absent on CUDA/CPU hosts."""
+    try:
+        npu = getattr(torch, "npu", None)
+        return npu is not None and bool(npu.is_available())
+    except Exception:
+        return False
+
+
+def _npu_chunk_op_available():
+    """True only when torch_npu ships ``npu_chunk_gated_delta_rule`` (26.1.0+)."""
+    try:
+        return _npu_available() and hasattr(torch.ops.npu, "npu_chunk_gated_delta_rule")
+    except Exception:
+        return False
+
+
+def gdn_chunk_solution(device=None):
+    """Device solution selector for the Qwen3.5 GDN chunk op (R-15).
+
+    ``device`` may be a torch.device / string / index; it defaults to the process accelerator.
+    Ascend NPU resolves to torch_npu's ``npu_chunk_gated_delta_rule`` (26.1.0) when the build
+    ships it; on builds without it (e.g. torch_npu 2.10.0.post2) the pure-torch reference
+    (``unsloth_zoo.gdn_torch_chunk.torch_chunk_gated_delta_rule``) runs instead. Every non-NPU
+    backend keeps the fla custom-op path, so CUDA/ROCm behaviour is unchanged (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        if _npu_chunk_op_available():
+            return _GDNSolution("npu_chunk_gated_delta_rule")
+        return _GDNSolution("gdn_torch_reference")
+    return _GDNSolution("fla_custom_op")
+
+
+def gdn_chunk_forward(q, k, v, g=None, beta=None, scale=None, cu_seqlens=None):
+    """Qwen3.5 GDN chunk forward on the selected device solution (R-15).
+
+    Returns ``o [B, T, H, V]`` (the op's first output). NPU: torch_npu CGDR when available,
+    else the pure-torch reference (fla's contract in torch). Non-NPU keeps the fla custom-op
+    path (G5). ``g`` / ``beta`` default to a neutral gate (no decay / pass-through) so the
+    forward is well-defined for shape / finiteness checks.
+    """
+    if q.device.type == "npu":
+        solution = gdn_chunk_solution(q.device)
+        if solution.name == "npu_chunk_gated_delta_rule":
+            if scale is None:
+                scale = q.shape[-1] ** -0.5
+            res = torch.ops.npu.npu_chunk_gated_delta_rule(
+                q, k, v,
+                beta=beta,
+                g=g,
+                scale=scale,
+                actual_seq_lengths=cu_seqlens,
+            )
+            return res[0] if isinstance(res, (tuple, list)) else res
+        from unsloth_zoo.gdn_torch_chunk import torch_chunk_gated_delta_rule
+        if g is None:
+            g = torch.zeros(q.shape[:-1], dtype=torch.float32, device=q.device)
+        if beta is None:
+            beta = torch.ones(q.shape[:-1], dtype=torch.float32, device=q.device)
+        if scale is None:
+            scale = q.shape[-1] ** -0.5
+        o, _ = torch_chunk_gated_delta_rule(
+            q, k, v, g, beta,
+            scale=scale,
+            use_qk_l2norm_in_kernel=False,
+            cu_seqlens=cu_seqlens,
+        )
+        return o.to(q.dtype)
+    # Non-NPU (CUDA/ROCm): keep the fla custom-op path, unchanged (G5).
+    if _gdn_chunk is None:
+        raise RuntimeError(
+            "Unsloth: GDN chunk custom-op unavailable on this backend (fla not installed)."
+        )
+    if g is None:
+        g = torch.zeros(q.shape[:-1], dtype=torch.float32, device=q.device)
+    if beta is None:
+        beta = torch.ones(q.shape[:-1], dtype=torch.float32, device=q.device)
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
+    out = _gdn_chunk(q, k, v, g, beta, scale, cu_seqlens)
+    return out[0]
+
 
 def _causal_depthwise_conv(x, weight):
     """Causal depthwise conv as K shifted multiply-adds accumulated in fp32 (not conv1d); Inductor
