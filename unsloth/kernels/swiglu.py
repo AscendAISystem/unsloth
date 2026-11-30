@@ -51,6 +51,11 @@ def _fg_kernel(
 
 
 def swiglu_fg_kernel(e, g):
+    if e.device.type == "npu":
+        # Ascend NPU: fused SwiGLU (silu(e) * g) via torch_npu.npu_swiglu (R-21).
+        import torch_npu
+
+        return torch_npu.npu_swiglu(torch.cat((e, g), dim = -1), dim = -1)
     batch, seq_len, hd = e.shape
     n_elements = e.numel()
     h = torch.empty((batch, seq_len, hd), dtype = e.dtype, device = e.device)
@@ -131,6 +136,20 @@ def _DWf_DW_dfg_traced(DW, e, g):
 
 
 def swiglu_DWf_DW_dfg_kernel(DW, e, g):
+    if e.device.type == "npu":
+        # Ascend NPU: same math as the traced fallback (_DWf_DW_dfg_traced), written in place
+        # to preserve the Triton kernel's mutation contract (R-21).
+        e_float = e.float()
+        se = torch.sigmoid(e_float)
+        f = (se * e_float).to(DW.dtype)
+        h = f * g
+        df = DW * f
+        dg = DW * g
+        de = (dg.float() * se * (1.0 + e_float * (1.0 - se))).to(DW.dtype)
+        DW.copy_(h)
+        e.copy_(df)
+        g.copy_(de)
+        return DW, e, g
     if torch.compiler.is_compiling():
         return _DWf_DW_dfg_traced(DW, e, g)
     batch_seq_len, hd = e.shape  # Flattened to 2D, so 1st dim is bsz * seq_len

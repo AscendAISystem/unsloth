@@ -9,6 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import triton
 import triton.language as tl
 import torch
@@ -54,6 +55,10 @@ def _exact_forward_kernel(
 
 
 def geglu_exact_forward_kernel(gate, up):
+    if gate.device.type == "npu":
+        # Ascend NPU: exact GELU (erf) decomposition, R-22 (torch_npu.npu_geglu semantics
+        # do not match gelu(x)*g; F.gelu exact is equivalent).
+        return torch.nn.functional.gelu(gate) * up
     batch, seq_len, hd = gate.shape
     n_elements = gate.numel()
     device = gate.device
@@ -128,6 +133,21 @@ def _exact_backward_kernel(
 
 
 def geglu_exact_backward_kernel(DW, e, g):
+    if e.device.type == "npu":
+        # Ascend NPU: exact GEGLU backward, same math as the Triton kernel (R-22).
+        e_float = e.float()
+        f_partial = 0.5 * (torch.erf(e_float / math.sqrt(2.0)) + 1.0)
+        f = (f_partial * e_float).to(DW.dtype)
+        h = f * g
+        df = DW * f
+        dg = DW * g
+        t = 0.3989422804014327
+        df_de = f_partial + t * e_float * torch.exp(-0.5 * e_float * e_float)
+        de = (dg.float() * df_de).to(DW.dtype)
+        DW.copy_(h)
+        e.copy_(df)
+        g.copy_(de)
+        return DW, e, g
     batch_seq_len, hd = e.shape
     n_elements = e.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
@@ -175,6 +195,9 @@ def _approx_forward_kernel(
 
 
 def geglu_approx_forward_kernel(gate, up):
+    if gate.device.type == "npu":
+        # Ascend NPU: approximate (tanh) GELU decomposition, R-22.
+        return torch.nn.functional.gelu(gate, approximate = "tanh") * up
     batch, seq_len, hd = gate.shape
     n_elements = gate.numel()
     device = gate.device
@@ -257,6 +280,25 @@ def _approx_backward_kernel(
 
 
 def geglu_approx_backward_kernel(DW, e, g):
+    if e.device.type == "npu":
+        # Ascend NPU: approximate GEGLU backward, same math as the Triton kernel (R-22).
+        e_float = e.float()
+        s = 0.7978845608028654
+        a = s * e_float
+        b = a * 0.044715 * e_float * e_float
+        T = 1.0 + torch.tanh(a + b)
+        T2 = 0.5 * T
+        Q2 = -T2 * (T - 2.0) * (a + 3.0 * b)
+        df_de = T2 + Q2
+        f = (T2 * e_float).to(DW.dtype)
+        h = f * g
+        df = DW * f
+        dg = DW * g
+        de = (dg.float() * df_de).to(DW.dtype)
+        DW.copy_(h)
+        e.copy_(df)
+        g.copy_(de)
+        return DW, e, g
     batch_seq_len, hd = e.shape
     n_elements = e.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
