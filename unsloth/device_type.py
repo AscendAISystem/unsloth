@@ -179,8 +179,11 @@ except Exception:
     ALLOW_BITSANDBYTES = False
 else:
     if getattr(_bnb_probe, "__unsloth_shim__", False):
-        # Unsloth's NF4 stand-in (unsloth/bnb_shim): needs a CUDA / ROCm GPU for its kernels.
-        if DEVICE_TYPE not in ("cuda", "hip"):
+        # Unsloth's NF4 stand-in (unsloth/bnb_shim): CUDA / ROCm run its Triton kernels; on an
+        # Ascend NPU the stand-in's NF4 quant / dequant and 4-bit linear fall back to pure torch
+        # (unsloth/kernels/nf4.py + bnb_shim/bitsandbytes), so 4-bit QLoRA works there too.
+        # Every other backend (xpu, mps, ...) still clears the flags (G5: CUDA / HIP unchanged).
+        if DEVICE_TYPE not in ("cuda", "hip", "npu"):
             ALLOW_PREQUANTIZED_MODELS = False
             ALLOW_BITSANDBYTES = False
     elif not native_kernels_ready(_bnb_probe, DEVICE_TYPE):

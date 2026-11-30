@@ -168,6 +168,15 @@ class Params4bit(torch.nn.Parameter):
     ):
         return self.to(device = "xpu" if device is None else device, non_blocking = non_blocking)
 
+    def npu(
+        self,
+        device = None,
+        non_blocking: bool = False,
+    ):
+        # Ascend NPU (W18, R-44): `transfer_to_npu` and loaders call `.npu()` on parameters, so the
+        # stand-in's Params4bit needs the same accelerator method it has for cuda / xpu.
+        return self.to(device = "npu" if device is None else device, non_blocking = non_blocking)
+
     def to(self, *args, **kwargs):
         device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
         if device is not None and device.type != "meta" and not self.bnb_quantized:
