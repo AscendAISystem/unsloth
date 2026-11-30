@@ -6913,6 +6913,8 @@ def _flag_device(group = None):
     import torch.distributed as dist
 
     backend = str(dist.get_backend(group)).lower()
+    if "hccl" in backend and hasattr(torch, "npu") and torch.npu.is_available():
+        return torch.device("npu", torch.npu.current_device())
     if "nccl" in backend and torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     if "xccl" in backend and hasattr(torch, "xpu") and torch.xpu.is_available():

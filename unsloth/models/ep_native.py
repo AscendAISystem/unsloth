@@ -83,6 +83,7 @@ def ep_env_mesh():
         from torch.distributed.device_mesh import init_device_mesh
 
         cuda = torch.cuda.is_available()
+        npu = bool(getattr(torch, "npu", None) is not None and torch.npu.is_available())
         if cuda and not dist.is_initialized() and not dist.is_nccl_available():
             raise RuntimeError(
                 f"Unsloth: {_EP_ENV}={ep_env_size()} (expert parallel) runs its collectives over NCCL on CUDA GPUs, "
@@ -90,16 +91,18 @@ def ep_env_mesh():
                 "native Windows builds ship without it). Use a PyTorch build with NCCL (Linux or WSL), or "
                 "train on one GPU."
             )
-        if cuda:
+        if npu:
+            torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        elif cuda:
             torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
         if not dist.is_initialized():
             # As parallel_env.ParallelLayout.mesh (torchrun's environment); the Trainer's accelerate reuses it.
             from ..nccl_env import init_default_process_group
-            init_default_process_group("nccl" if cuda else "gloo")
+            init_default_process_group("hccl" if npu else ("nccl" if cuda else "gloo"))
         ep, world = ep_env_size(), dist.get_world_size()
         if world % ep:
             raise ValueError(f"Unsloth: {_EP_ENV}={ep} must divide WORLD_SIZE = {world}.")
-        device = "cuda" if cuda else "cpu"
+        device = "npu" if npu else ("cuda" if cuda else "cpu")
         if world == ep:
             mesh = init_device_mesh(device, (ep,), mesh_dim_names = ("ep",))["ep"]
         else:
@@ -1112,6 +1115,8 @@ def ep_clip_grad_norm_(
 
 def _group_device(group):
     import torch.distributed as dist
+    if dist.get_backend(group) == "hccl" and hasattr(torch, "npu") and torch.npu.is_available():
+        return torch.device("npu", torch.npu.current_device())
     if dist.get_backend(group) == "nccl" and torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     return torch.device("cpu")

@@ -796,15 +796,21 @@ def _ensure_process_group(
     """The default process group, created here only when nothing created it yet (transformers 4.x sets
     it up lazily; Trainer setup first runs TrainingArguments' own device setup). An explicit `backend`
     (TrainingArguments.ddp_backend) and `timeout` (ddp_timeout) are used as given; only the default
-    picks NCCL for CUDA and falls back to gloo when NCCL is missing (Windows CUDA builds)."""
+    picks NCCL for CUDA, HCCL for Ascend NPU, and falls back to gloo when the accelerator's backend is
+    missing (Windows CUDA builds)."""
     import torch.distributed as dist
 
     if dist.is_initialized():
         return dist
     if backend is None:
-        backend = "nccl" if device.type == "cuda" and dist.is_nccl_available() else "gloo"
+        if device.type == "npu":
+            backend = "hccl" if dist.is_hccl_available() else "gloo"
+        else:
+            backend = "nccl" if device.type == "cuda" and dist.is_nccl_available() else "gloo"
     if device.type == "cuda":
         torch.cuda.set_device(device)
+    elif device.type == "npu":
+        torch.npu.set_device(device)
     kwargs = {}
     if timeout is not None:
         kwargs["timeout"] = timeout
@@ -2457,6 +2463,9 @@ def native_clip_grad_norm_(
             device = device or g.device
     if device is None:
         return torch.tensor(0.0)
+    if device.type == "cpu" and hasattr(torch, "npu") and torch.npu.is_available() and dist.is_initialized():
+        if dist.get_backend() == "hccl":
+            device = torch.device("npu", torch.npu.current_device())
     if device.type == "cpu" and torch.cuda.is_available() and dist.is_initialized():
         if dist.get_backend() == "nccl":
             device = torch.device("cuda", torch.cuda.current_device())
@@ -3879,6 +3888,8 @@ def _all_ranks_agree(flags, group):
     device = "cpu"
     if "gloo" not in backend and "nccl" in backend:
         device = torch.device("cuda", torch.cuda.current_device())
+    elif "gloo" not in backend and "hccl" in backend and hasattr(torch, "npu") and torch.npu.is_available():
+        device = torch.device("npu", torch.npu.current_device())
     t = torch.tensor([1 if f else 0 for f in values], dtype = torch.int32, device = device)
     dist.all_reduce(t, op = dist.ReduceOp.MIN, group = group)
     out = [bool(v) for v in t.tolist()]
