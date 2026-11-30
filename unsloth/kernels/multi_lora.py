@@ -53,6 +53,7 @@ __all__ = [
     "drop_absent_adapter_grads_",
     "adapter_state_dict",
     "set_multi_lora_triton",
+    "multi_lora_solution",
     "MULTI_LORA_MOE_STATS",
 ]
 
@@ -91,6 +92,41 @@ def set_multi_lora_triton(enabled: bool) -> None:
 
 def _use_triton(X: torch.Tensor) -> bool:
     return _TRITON_ENABLED and X.device.type in ("cuda", "xpu")
+
+
+class _MultiLoraSolution:
+    """Handle returned by ``multi_lora_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<multi_lora_solution {self.name}>"
+
+
+def multi_lora_solution(device = None):
+    """Device solution selector for the Multi-LoRA segmented GEMM family (R-07).
+
+    Ascend NPU resolves to ``npu_sgmv``: the Triton ``unsloth::multi_lora_seg_mm`` kernels issue
+    NVIDIA PTX and have no Ascend equivalent, so ``MultiLoraBatch`` routing runs the pure-torch
+    combination (per-adapter ``torch.where`` mask + matmul, see ``multi_lora_linear`` /
+    ``multi_lora_delta``; performance-degraded vs the fused segment kernels). CUDA / XPU keep the
+    Triton kernels (G5).
+    """
+    dev_type = (
+        torch.device(device).type
+        if device is not None
+        else (
+            "npu"
+            if getattr(torch, "npu", None) is not None and torch.npu.is_available()
+            else "cuda"
+        )
+    )
+    if dev_type == "npu":
+        return _MultiLoraSolution("npu_sgmv")
+    return _MultiLoraSolution("triton_seg_mm")
 
 
 @dataclass
