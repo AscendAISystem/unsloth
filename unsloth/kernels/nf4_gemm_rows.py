@@ -17,10 +17,11 @@ import triton
 import triton.language as tl
 
 from ..rocm_build import is_rocm_torch
+from ..device_type import DEVICE_TYPE
 from .nf4 import _HAS_MUL_RN, _mul, _nf4_lut
 from .triton_launch import tag_compile_cache
 
-__all__ = ["nf4_gemm_rows", "nf4_gemm_rows_supported", "MAX_ROWS"]
+__all__ = ["nf4_gemm_rows", "nf4_gemm_rows_supported", "nf4_gemm_rows_solution", "MAX_ROWS"]
 
 MAX_ROWS = 16
 
@@ -146,6 +147,31 @@ def nf4_gemm_rows_supported(device):
         return _capability(device.index)[0] >= 8
     except Exception:
         return False
+
+
+class _GemmRowsSolution:
+    """Handle returned by ``nf4_gemm_rows_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<nf4_gemm_rows_solution {self.name}>"
+
+
+def nf4_gemm_rows_solution(device = None):
+    """Device solution selector for the NF4 small-batch GEMM.
+
+    Ascend NPU resolves to ``npu_nf4_gemm_rows``: dequantize + matmul torch combination
+    (performance-degraded vs the fused Triton kernel, which has no Ascend equivalent).
+    Every other backend keeps the Triton kernel (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _GemmRowsSolution("npu_nf4_gemm_rows")
+    return _GemmRowsSolution("triton_nf4_gemm_rows")
 
 
 # (BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages) for sweeps and tests; None picks per shape below.
@@ -307,6 +333,14 @@ def nf4_gemm_rows(X, W_u8, absmax, code2, absmax2, offset, code, blocksize, bloc
     blocksize = int(blocksize)
     nested = code2 is not None
     blocksize2 = int(blocksize2) if nested else 0
+    if X.device.type == "npu":
+        # Ascend NPU (R-06): no fused small-batch GEMM -> dequantize + matmul combination.
+        from .nf4 import dequantize_nf4
+
+        Wd = dequantize_nf4(
+            W_u8, absmax, code2, absmax2, offset, code, blocksize, blocksize2, shape, X.dtype
+        )
+        return torch.matmul(X, Wd.t())
     config = _check(X, N, K, blocksize, blocksize2, nested)
     if config is None:
         return None

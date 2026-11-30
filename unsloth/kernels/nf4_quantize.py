@@ -18,9 +18,10 @@ import triton
 import triton.language as tl
 
 from ..rocm_build import is_rocm_torch
+from ..device_type import DEVICE_TYPE
 from .triton_launch import tag_compile_cache
 
-__all__ = ["quantize_4bit_triton", "quantize_8bit_triton"]
+__all__ = ["quantize_4bit_triton", "quantize_8bit_triton", "quantize_4bit_solution"]
 
 # A +rocm build that leaves torch.version.hip unset must still take the IEEE path: the inline asm is PTX.
 _EXACT = not is_rocm_torch(torch) and os.environ.get("TRITON_INTERPRET", "0") != "1"
@@ -170,8 +171,46 @@ def _quant8_kernel(
 tag_compile_cache(__file__)
 
 
+class _QuantizeSolution:
+    """Handle returned by ``quantize_4bit_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<quantize_solution {self.name}>"
+
+
+def quantize_4bit_solution(device = None):
+    """Device solution selector for the 4-bit / 8-bit blockwise quantization.
+
+    Ascend NPU resolves to ``npu_quantize_4bit``: the bnb_shim torch quantization path
+    (``_Q.quantize_4bit_torch`` / ``quantize_8bit_torch``); the NVIDIA/ROCm Triton kernels have
+    no Ascend equivalent (performance-degraded). Every other backend keeps the Triton kernel (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _QuantizeSolution("npu_quantize_4bit")
+    return _QuantizeSolution("triton_quantize_4bit")
+
+
+def _quantize_4bit_npu(A, blocksize, nf4):
+    from unsloth.bnb_shim.bitsandbytes import _quantize as _Q
+
+    return _Q.quantize_4bit_torch(A, blocksize, "nf4" if nf4 else "fp4")
+
+
+def _quantize_8bit_npu(A, code, blocksize):
+    from unsloth.bnb_shim.bitsandbytes import _quantize as _Q
+
+    return _Q.quantize_8bit_torch(A, code, blocksize)
+
+
 def quantize_4bit_triton(A, thresholds, blocksize, nf4):
-    """A contiguous on a CUDA / ROCm device: (packed uint8 [(n + 1) // 2], fp32 absmax [blocks])."""
+    """A contiguous on a CUDA / ROCm device: (packed uint8 [(n + 1) // 2], fp32 absmax [blocks]).
+    On Ascend NPU the same contract is served by the bnb_shim torch quantization path (R-25)."""
     n = A.numel()
     blocks = -(n // -blocksize)
     n_bytes = (n + 1) // 2
@@ -179,6 +218,8 @@ def quantize_4bit_triton(A, thresholds, blocksize, nf4):
     absmax = torch.empty(blocks, dtype = torch.float32, device = A.device)
     if n == 0:
         return out, absmax
+    if A.device.type == "npu":
+        return _quantize_4bit_npu(A, blocksize, nf4)
     rows = max(1, min(64, 4096 // blocksize))
     # Launch on the operand's device, not the current one.
     with torch.cuda.device(A.device):
@@ -200,13 +241,16 @@ def quantize_4bit_triton(A, thresholds, blocksize, nf4):
 
 
 def quantize_8bit_triton(A, code, blocksize):
-    """A contiguous, code the fp32 [256] dynamic map: (uint8 codes like A, fp32 absmax [blocks])."""
+    """A contiguous, code the fp32 [256] dynamic map: (uint8 codes like A, fp32 absmax [blocks]).
+    On Ascend NPU the same contract is served by the bnb_shim torch quantization path (R-25)."""
     n = A.numel()
     blocks = -(n // -blocksize)
     out = torch.empty(A.shape, dtype = torch.uint8, device = A.device)
     absmax = torch.empty(blocks, dtype = torch.float32, device = A.device)
     if n == 0:
         return out, absmax
+    if A.device.type == "npu":
+        return _quantize_8bit_npu(A, code, blocksize)
     rows = max(1, min(16, 4096 // blocksize))
     with torch.cuda.device(A.device):
         _quant8_kernel[(-(blocks // -rows),)](

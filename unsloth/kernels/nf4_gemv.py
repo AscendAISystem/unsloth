@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from ..rocm_build import is_rocm_torch
+from ..device_type import DEVICE_TYPE
 from .nf4 import _HAS_MUL_RN, _HAS_TL_GATHER, _mul, _nf4_lut
 from .triton_launch import launch, relaunch, tag_compile_cache
 
@@ -23,6 +24,7 @@ __all__ = [
     "gemv_nf4_rows",
     "gemv_nf4_rows_planned",
     "triton_gemv_eager",
+    "gemv_nf4_solution",
 ]
 
 
@@ -561,6 +563,55 @@ _is_compiling = torch.compiler.is_compiling
 _current_device = torch.cuda.current_device
 
 
+class _GemvNF4Solution:
+    """Handle returned by ``gemv_nf4_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<gemv_nf4_solution {self.name}>"
+
+
+def gemv_nf4_solution(device = None):
+    """Device solution selector for the NF4 GEMV family.
+
+    Ascend NPU resolves to ``npu_gemv_nf4``: dequantize the packed weight with the torch NF4
+    dequant combination, then a plain matmul (performance-degraded vs the fused Triton kernel,
+    which has no Ascend equivalent). Every other backend keeps the Triton kernel (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _GemvNF4Solution("npu_gemv_nf4")
+    return _GemvNF4Solution("triton_gemv_nf4")
+
+
+def _gemv_nf4_npu(X, W_u8, absmax, code2, absmax2, offset, code, blocksize, blocksize2, shape, dtype, out = None):
+    """Ascend NPU GEMV (R-05): dequantize + matmul combination."""
+    from .nf4 import dequantize_nf4
+
+    out_features, in_features = int(shape[0]), int(shape[1])
+    Wd = dequantize_nf4(
+        W_u8,
+        absmax,
+        code2,
+        absmax2,
+        offset,
+        code,
+        int(blocksize),
+        int(blocksize2) if code2 is not None else 0,
+        [out_features, in_features],
+        dtype,
+    ).to(X.dtype)
+    result = torch.matmul(X, Wd.t())
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
 def gemv_nf4(
     X,
     W_u8,
@@ -583,6 +634,10 @@ def gemv_nf4(
     if not X.is_contiguous():
         X = X.contiguous()
     blocksize2 = int(blocksize2) if code2 is not None else 0
+    if X.device.type == "npu":
+        return _gemv_nf4_npu(
+            X, W_u8, absmax, code2, absmax2, offset, code, blocksize, blocksize2, shape, dtype, out
+        )
     if _is_compiling():
         result = _gemv_nf4_op(
             X,
@@ -708,6 +763,10 @@ def gemv_nf4_rows(
     can contract a multi-row binary differently, so a few outputs can differ from gemv_nf4 by fp32 rounding."""
     N, K = int(shape[0]), int(shape[1])
     blocksize, blocksize2 = int(blocksize), int(blocksize2) if code2 is not None else 0
+    if X.device.type == "npu":
+        return _gemv_nf4_npu(
+            X, W_u8, absmax, code2, absmax2, offset, code, blocksize, blocksize2, shape, X.dtype, out
+        )
     if _is_compiling():
         result = _gemv_nf4_rows_op(
             X, W_u8, absmax, code2, absmax2, offset, code, blocksize, blocksize2, N, K, max_rows

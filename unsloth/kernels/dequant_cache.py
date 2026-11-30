@@ -633,6 +633,11 @@ def dequantize(
     holds W. Eager only; callers must not write into the result. rows: rows_of(X) of the matmul."""
     from .utils import fast_dequantize
 
+    if W.device.type == "npu":
+        # Ascend NPU (R-09): the VRAM-budget cache is CUDA-memory driven; keep the torch dequant
+        # combination (utils.fast_dequantize's NPU branch) instead of the CUDA cache machinery.
+        return fast_dequantize(W, quant_state, use_global_buffer = use_global_buffer, dtype = dtype)
+
     if (
         _MODE is None
         or quant_state is None
@@ -791,6 +796,16 @@ try:
         @torch.library.register_fake("unsloth::nf4_cached_addmm_", lib = _LIB)
         def _(out, X, W, absmax, code2, absmax2, offset, code, blocksize, blocksize2, shape, dtype):
             return None
+
+        # Ascend NPU (R-09): _matmul_impl / _addmm_impl are pure torch (matmul / addmm_), so they
+        # run unchanged on NPU. Register the NPU dispatch keys in addition to CUDA (G5: CUDA kept).
+        for _dispatch in ("NPU", "PrivateUse1"):
+            try:
+                _LIB.impl("nf4_cached_matmul", _matmul_impl, _dispatch)
+                _LIB.impl("nf4_cached_addmm_", _addmm_impl, _dispatch)
+                break
+            except Exception:
+                continue
 
         _HAS_OPS = True
 except Exception:

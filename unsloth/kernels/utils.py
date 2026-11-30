@@ -1597,6 +1597,66 @@ _fast_dequantize_bnb = fast_dequantize
 _fast_gemv_bnb = fast_gemv
 
 
+class _DequantSolution:
+    """Handle returned by ``fast_dequantize_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<dequant_solution {self.name}>"
+
+
+def fast_dequantize_solution(device = None):
+    """Device solution selector for fast_dequantize / fast_gemv.
+
+    Ascend NPU resolves to ``npu_dequantize_combo`` (the torch NF4 dequant combination in
+    nf4.dequantize_nf4); the CUDA/ROCm ctypes/Triton kernels have no Ascend equivalent, so it is
+    performance-degraded. Every other backend keeps the original path (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _DequantSolution("npu_dequantize_combo")
+    return _DequantSolution("bnb_dequantize")
+
+
+def _npu_fast_dequantize(W, quant_state = None, out = None, use_global_buffer = False, dtype = None):
+    """Ascend NPU dequant combination (R-30): mirrors the CUDA branch's contract but decodes with
+    the pure-torch NF4 dequant (nf4.dequantize_nf4 NPU branch) instead of ctypes/Triton launches."""
+    if isinstance(W, Float8Tensor):
+        return W.dequantize()
+    if quant_state is None:
+        return W
+    if W.dtype == torch.float8_e4m3fn:
+        return weight_dequant(W, quant_state, dtype or torch.bfloat16)
+    if type(quant_state) is NVFP4QuantState:
+        return nvfp4_dequantize(W, quant_state.scale, quant_state.global_scale, quant_state.dtype)
+    absmax, shape, sdtype, blocksize, code, code2, absmax2, offset, blocksize2 = (
+        _unpack_quant_state(quant_state)
+    )
+    if code is None:
+        code = bnb_functional.get_4bit_type("nf4", device = W.device)
+    from .nf4 import dequantize_nf4
+
+    outd = dequantize_nf4(
+        W,
+        absmax,
+        code2,
+        absmax2,
+        offset,
+        code,
+        int(blocksize),
+        int(blocksize2) if code2 is not None else 0,
+        shape,
+        dtype or sdtype,
+        out = out,
+    )
+    # Careful returning transposed data, as the CUDA path does.
+    return outd.t() if W.shape[0] == 1 else outd
+
+
 def fast_dequantize(
     W,
     quant_state = None,
@@ -1611,6 +1671,10 @@ def fast_dequantize(
     # A packed MXFP4 base hands in weight_packed (or its .t()) with a decoder as the quant state.
     if getattr(quant_type, "_unsloth_packed_weight_state", False):
         return quant_state.dequantize(W)
+    if getattr(W, "device", None) is not None and W.device.type == "npu":
+        return _npu_fast_dequantize(
+            W, quant_state, out = out, use_global_buffer = use_global_buffer, dtype = dtype
+        )
     return _fast_dequantize_bnb(
         W, quant_state, out = out, use_global_buffer = use_global_buffer, dtype = dtype
     )
@@ -1624,6 +1688,9 @@ def fast_gemv(
 ):
     if type(quant_state) is Int4QuantState:
         return _int4_matmul(X, W, quant_state, out = out)
+    if getattr(W, "device", None) is not None and W.device.type == "npu":
+        Wd = _npu_fast_dequantize(W, quant_state, dtype = X.dtype)
+        return torch_matmul(X, Wd.t(), out = out)
     return _fast_gemv_bnb(X, W, quant_state, out = out)
 
 

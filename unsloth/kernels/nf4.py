@@ -18,11 +18,13 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from unsloth_zoo.utils import Version
 
+from ..device_type import DEVICE_TYPE
 from .triton_launch import launch, relaunch, tag_compile_cache
 
 __all__ = [
     "dequantize_nf4",
     "dequantize_nf4_planned",
+    "dequantize_nf4_solution",
 ]
 
 # libdevice mul_rn is never contracted into an FMA (Inductor re-emits kernels with fp fusion on) and
@@ -373,6 +375,76 @@ if not _HAS_MUL_RN:
 tag_compile_cache(__file__)
 
 
+class _NF4Solution:
+    """Handle returned by ``dequantize_nf4_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<nf4_solution {self.name}>"
+
+
+def dequantize_nf4_solution(device = None):
+    """Device solution selector for the NF4 dequantize family.
+
+    Ascend NPU resolves to ``npu_dequantize_nf4`` (a torch/bnb unpack + codebook + block-scale
+    combination; the NVIDIA fused Triton kernel has no Ascend equivalent, so it is a
+    performance-degraded but numerically equivalent path). Every other backend keeps the
+    Triton kernel, so CUDA/ROCm behaviour is unchanged (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _NF4Solution("npu_dequantize_nf4")
+    return _NF4Solution("triton_dequantize_nf4")
+
+
+def _dequantize_nf4_torch(
+    W,
+    absmax,
+    code2,
+    absmax2,
+    offset,
+    code,
+    blocksize,
+    blocksize2,
+    shape,
+    dtype,
+    out = None,
+):
+    """Pure-torch NF4 dequant for Ascend NPU (R-04).
+
+    Mirrors bitsandbytes' ``dequantize_4bit_blockwise`` / the shim's torch path: when the absmax
+    is double quantized it is decoded from ``code2[absmax] * absmax2 + offset`` first, then the
+    packed bytes are split into high/low nibbles, looked up in the fp32 codebook and scaled by
+    the per-block absmax. The fused Triton kernel above has no Ascend equivalent, so this is the
+    performance-degraded fallback; the values match the kernel's math (nibble-high-first order).
+    """
+    n = math.prod(shape)
+    code_t = code.to(device = W.device, dtype = torch.float32)
+    if code2 is not None:
+        # absmax is uint8 here: absmax_fp32 = code2[absmax] * absmax2(per block) + offset.
+        absmax_q = absmax.reshape(-1).long()
+        absmax_f = code2.to(device = W.device, dtype = torch.float32)[absmax_q]
+        scale2 = absmax2.to(device = W.device, dtype = torch.float32).repeat_interleave(
+            blocksize2
+        )[: absmax_q.numel()]
+        absmax_f = absmax_f * scale2 + offset.to(device = W.device, dtype = torch.float32)
+    else:
+        absmax_f = absmax.to(device = W.device, dtype = torch.float32)
+    packed = W.reshape(-1).view(torch.uint8)
+    # High nibble is the earlier element, as bitsandbytes packs it.
+    q = torch.stack([packed >> 4, packed & 0x0F], dim = -1).reshape(-1)[:n]
+    scale = absmax_f.repeat_interleave(blocksize)[:n]
+    result = (code_t[q.long()] * scale).to(dtype).view(shape)
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
+
+
 def dequantize_nf4(
     W: torch.Tensor,
     absmax: torch.Tensor,
@@ -395,6 +467,12 @@ def dequantize_nf4(
         raise ValueError(f"Unsloth: dequantize_nf4 needs power-of-two blocksizes, got {blocksize}")
     if out is not None and (out.dtype != dtype or out.numel() != math.prod(shape)):
         raise ValueError("Unsloth: dequantize_nf4 out has the wrong dtype or size")
+    if W.device.type == "npu":
+        # Ascend NPU (R-04): no fused Triton kernel -> pure-torch dequant combination. The
+        # CUDA/ROCm Triton path above is left untouched (G5).
+        return _dequantize_nf4_torch(
+            W, absmax, code2, absmax2, offset, code, blocksize, blocksize2, shape, dtype, out
+        )
     if torch.compiler.is_compiling():
         if out is None:
             return torch.ops.unsloth.dequantize_nf4(
