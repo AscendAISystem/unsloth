@@ -104,13 +104,45 @@ def enabled():
         return True
     if flag == "0":
         return False
+    # UNSLOTH_BLOCK_CUDAGRAPHS=off turns block CUDA graphs off; on Ascend NPU (C06) it also keeps
+    # decode graphs eager, the fallback the switch documents. An explicit UNSLOTH_DECODE_CUDA_GRAPHS=1
+    # above still wins.
+    if os.environ.get("UNSLOTH_BLOCK_CUDAGRAPHS", "").strip().lower() == "off":
+        return False
     return _DEFAULT_OK and getattr(_TLS, "rl_depth", 0) > 0
+
+
+def _is_npu_available():
+    try:
+        npu = getattr(torch, "npu", None)
+        return npu is not None and bool(npu.is_available())
+    except Exception:
+        return False
+
+
+def _new_graph():
+    """A CUDA graph on CUDA, an NPU graph on Ascend (A08). Under transfer_to_npu
+    torch.cuda.CUDAGraph already resolves to NPUGraph; the explicit branch below keeps the NPU
+    choice even with the overlay off (G5: the CUDA CUDAGraph path is the fallback and stays)."""
+    npu = getattr(torch, "npu", None)
+    if npu is not None:
+        try:
+            graphs = getattr(npu, "graphs", None)
+            if npu.is_available() and graphs is not None and hasattr(graphs, "NPUGraph"):
+                return graphs.NPUGraph()
+        except Exception:
+            pass
+    return torch.cuda.CUDAGraph()
 
 
 def _default_ok():
     # RL default is NVIDIA CUDA and gfx1151 ROCm with skinny linear on (measured token-equal and
     # faster); other HIP archs unverified (=1 still forces); XPU, MPS, CPU never use graphs.
+    # Ascend NPU (A08): capture+replay is verified, but the full decode machinery is not validated
+    # by default, so it stays eager unless UNSLOTH_DECODE_CUDA_GRAPHS=1 forces it.
     try:
+        if _is_npu_available():
+            return False
         if not torch.cuda.is_available():
             return False
         if torch.version.hip is None:
@@ -1316,7 +1348,9 @@ def decode_step(
 ):
     """Replays (capturing on first use) the decode step; returns (logits, past_key_values) or None
     for the eager path."""
-    if torch.is_grad_enabled() or not input_ids.is_cuda:
+    # CUDA graphs on CUDA, NPU graphs on Ascend (A08): a device tensor on either may decode by graph.
+    dev_type = getattr(getattr(input_ids, "device", None), "type", None)
+    if torch.is_grad_enabled() or dev_type not in ("cuda", "npu"):
         return None
     if (
         getattr(fast_forward_inference, "_unsloth_graph_attention", None)
@@ -1531,12 +1565,12 @@ def _capture(
                 out = fn()
                 fixed = out if fn().data_ptr() == out.data_ptr() else torch.empty_like(out)
                 step.cores.append(fn if fixed is out else (lambda: fixed.copy_(fn())))
-                graph = torch.cuda.CUDAGraph()
+                graph = _new_graph()
                 step.segments.append(graph)
                 _begin(graph, state.pool)
                 return fixed
 
-            graph = torch.cuda.CUDAGraph()
+            graph = _new_graph()
             step.segments.append(graph)
             if span is None:
                 st.attention = split
@@ -1572,7 +1606,7 @@ def _reset_rng_capture_flag(device):
                 x = torch.zeros(1, device = device)
                 stream = capture_stream(StreamClaim())
                 stream.wait_stream(torch.cuda.current_stream())
-                graph = torch.cuda.CUDAGraph()
+                graph = _new_graph()
                 with torch.inference_mode(inference), torch.cuda.stream(stream):
                     graph.capture_begin(capture_error_mode = "thread_local")
                     try:

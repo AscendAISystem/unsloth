@@ -1283,6 +1283,15 @@ def _auto_platform_reason():
     """Why auto mode can never turn graphs on in this process (None: it may)."""
     if getattr(torch.version, "hip", None):
         return "ROCm"
+    # Ascend NPU (C06): auto mode keeps block CUDA-graphs off — torch.compile's cudagraph trees are
+    # not validated on triton-ascend, so NPU defaults to eager blocks; UNSLOTH_BLOCK_CUDAGRAPHS=1
+    # still forces them on (through torch_npu's NPUGraph).
+    try:
+        npu = getattr(torch, "npu", None)
+        if npu is not None and npu.is_available():
+            return "Ascend NPU (UNSLOTH_BLOCK_CUDAGRAPHS=1 to force)"
+    except Exception:
+        pass
     from packaging.version import Version
 
     if Version(torch.__version__.split("+")[0]) < Version(_AUTO_MIN_TORCH):

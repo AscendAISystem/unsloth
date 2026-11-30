@@ -86,6 +86,11 @@ class _Cuda:
     @staticmethod
     def available():
         # NVIDIA CUDA only: HIP replay is not verified against the eager step.
+        # Ascend NPU (A08): the generic multi-segment decode machinery is not validated there either,
+        # so NPU hosts decode eagerly here; the CUDA-graph decode path in _decode_graphs is the
+        # NPU-capable one.
+        if G._is_npu_available():
+            return False
         return torch.version.hip is None and torch.cuda.is_available()
 
     @staticmethod

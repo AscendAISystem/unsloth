@@ -14124,6 +14124,17 @@ def fix_torchao_safe_int_mm_repr_probe():
     installed, False when there is nothing to do, None when torchao is absent or the fix is off."""
     if os.environ.get(_TORCHAO_INT_MM_ENV, "1").strip() == "0":
         return None
+    # Ascend NPU (A08/C06): this patch repairs a CUDA-graph capture failure in torchao's int8
+    # GEMM (repr -> .item() -> device sync). On NPU the CUDA-graph capture path does not run
+    # (decode graphs stay eager; NPU capture goes through torch_npu's NPUGraph), so skip the
+    # CUDA-only patch there while keeping it for CUDA hosts (G5).
+    try:
+        import torch
+        npu = getattr(torch, "npu", None)
+        if npu is not None and bool(npu.is_available()):
+            return None
+    except Exception:
+        pass
     try:
         if importlib.util.find_spec("torchao") is None:
             return None
