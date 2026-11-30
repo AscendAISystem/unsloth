@@ -283,10 +283,10 @@ def prepare_bf16_training(model):
             not _plain_parameter(p)
             or p.dtype not in (torch.float32, torch.bfloat16)
             or not p.is_contiguous()
-            or p.device.type not in ("cpu", "cuda")
+            or p.device.type not in ("cpu", "cuda", "npu")
         ):
             raise ValueError(
-                "BF16 training requires contiguous plain FP32/BF16 CPU or CUDA parameters "
+                "BF16 training requires contiguous plain FP32/BF16 CPU, CUDA or NPU parameters "
                 "(under FSDP2, call prepare_bf16_training before the model is sharded)"
             )
         if p.grad is not None:
@@ -295,6 +295,23 @@ def prepare_bf16_training(model):
         for p in params:
             p.data = p.data.to(torch.bfloat16)
     return model
+
+
+def _npu_update(p, g, m, v, step, lr, seed, offset, beta1, beta2, eps, weight_decay):
+    """NPU AdamWBF16 update: same AdamW math as _cpu_update, without stochastic rounding.
+
+    torch_npu's npu device keeps BF16 params + FP32 moments; the stochastic-rounding
+    branch draws CPU random and would mix devices, so NPU uses the plain FP32 math
+    (BF16 params + FP32 moments) which is numerically equivalent to the CPU path
+    minus the random rounding (W21: AdamWBF16 挂 NPU 优化器).
+    """
+    gf = g.float()
+    m.mul_(beta1).add_(gf * (1 - beta1))
+    v.mul_(beta2).add_(gf.square() * (1 - beta2))
+    t = int(step)
+    value = p.float() * (1 - lr * weight_decay)
+    value = value - lr * (m / (1 - beta1**t)) / ((v / (1 - beta2**t)).sqrt() + eps)
+    p.copy_(value.to(p.dtype))
 
 
 def _cpu_update(p, g, m, v, step, lr, seed, offset, beta1, beta2, eps, weight_decay):
@@ -381,7 +398,7 @@ class AdamWBF16(torch.optim.Optimizer):
                 or not _dense_parameter(p)
                 or p.dtype != torch.bfloat16
                 or not _local(p).is_contiguous()
-                or p.device.type not in ("cpu", "cuda")
+                or p.device.type not in ("cpu", "cuda", "npu")
                 or p.numel() > 2**32
             ):
                 raise ValueError(
@@ -416,8 +433,8 @@ class AdamWBF16(torch.optim.Optimizer):
                 or not _local(p).is_contiguous()
             ):
                 raise ValueError("AdamWBF16 requires contiguous plain BF16 parameters")
-            if p.device.type not in ("cpu", "cuda"):
-                raise ValueError("AdamWBF16 supports CPU and CUDA only")
+            if p.device.type not in ("cpu", "cuda", "npu"):
+                raise ValueError("AdamWBF16 supports CPU, CUDA and NPU")
             if p.device.type == "cuda" and triton is None:
                 raise RuntimeError("CUDA AdamWBF16 requires Triton")
         index = 0
@@ -485,11 +502,33 @@ class AdamWBF16(torch.optim.Optimizer):
                     by_device.setdefault(p.device, []).append(p)
             for device, params in by_device.items():
                 lr = torch.as_tensor(group["lr"], dtype = torch.float32, device = device)
-                torch._foreach_add_([self.state[p]["step"] for p in params], 1)
+                if device.type == "npu":
+                    # aclnn ForeachAddScalarV2 lacks DT_INT64; increment per-tensor on NPU.
+                    for p in params:
+                        self.state[p]["step"].add_(1)
+                else:
+                    torch._foreach_add_([self.state[p]["step"] for p in params], 1)
                 if device.type == "cpu":
                     for p in params:
                         state = self.state[p]
                         _cpu_update(
+                            _local(p),
+                            _local(p.grad),
+                            _local(state["exp_avg"]),
+                            _local(state["exp_avg_sq"]),
+                            state["step"],
+                            lr,
+                            state["sr_seed"],
+                            _shard_offset(p),
+                            *group["betas"],
+                            group["eps"],
+                            group["weight_decay"],
+                        )
+                    continue
+                if device.type == "npu":
+                    for p in params:
+                        state = self.state[p]
+                        _npu_update(
                             _local(p),
                             _local(p.grad),
                             _local(state["exp_avg"]),

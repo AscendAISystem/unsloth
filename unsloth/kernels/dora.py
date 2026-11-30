@@ -196,7 +196,7 @@ def _cross_term_fp32(weight, lora_A_weight):
         A_2 = torch.cat((hi.to(lowp), (A_f - hi).to(lowp)))
     else:
         A_2 = lora_A_weight.to(lowp)
-    if _MM_OUT_DTYPE and weight.is_cuda and not (lowp == torch.float16 and _fp16_accumulation()):
+    if _MM_OUT_DTYPE and weight.device.type == "cuda" and not (lowp == torch.float16 and _fp16_accumulation()):
         WA = torch.mm(A_2, weight.t(), out_dtype = torch.float32)
     else:
         # 16-bit values are exact in float32 (and in TF32); upcast W in bounded row chunks.
