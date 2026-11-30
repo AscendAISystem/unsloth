@@ -118,6 +118,26 @@ def supported(merged, W, group_size):
     )
 
 
+def _int4_residual_torch(merged, W, group_size, quantized):
+    """Pure-torch mirror of _int4_residual_kernel: groupwise int4 fake quantize of merged.to(W.dtype),
+    then R = Q(M16) - (M - W) (or Q(M16) when quantized), rounded to W.dtype."""
+    rows, cols = W.shape
+    x = merged.to(W.dtype).float().view(rows, -1, group_size)
+    hi = x.amax(dim = -1, keepdim = True)
+    lo = x.amin(dim = -1, keepdim = True)
+    scale = (hi - lo).clamp(min = 1e-6) / 15.0
+    zero = lo + scale * 8.0
+    q = torch.round((x - lo) / scale).clamp(0.0, 15.0) - 8.0
+    scale16 = scale.to(W.dtype).float()
+    zero16 = zero.to(W.dtype).float()
+    q = q * scale16 + zero16
+    q = q.to(W.dtype).float().view(rows, cols)
+    if quantized:
+        return q.to(W.dtype)
+    # as merged.sub_(W).neg_().add_(quantized)
+    return (q - (merged.float() - W.float())).to(W.dtype)
+
+
 def int4_residual(
     merged,
     W,
@@ -125,6 +145,11 @@ def int4_residual(
     quantized = False,
 ):
     """R = Q(M16) - (M - W) in W.dtype (quantized = True: Q(M16) itself), bitwise the eager PyTorch result."""
+    if merged.device.type == "npu":
+        # Ascend NPU (R-29): the Triton residual kernel has no Ascend equivalent; the same groupwise
+        # int4 fake quantization + residual arithmetic in pure torch (performance-degraded). The
+        # CUDA/ROCm Triton path below is left untouched (G5).
+        return _int4_residual_torch(merged, W, group_size, quantized)
     out = torch.empty(W.shape, dtype = W.dtype, device = W.device)
     rows, cols = W.shape
     grid = (-(-rows // _BLOCK_ROWS), cols // group_size)

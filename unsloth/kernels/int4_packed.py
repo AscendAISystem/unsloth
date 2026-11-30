@@ -32,6 +32,7 @@ __all__ = [
     "int4_fast_self_check",
     "int4_matmul",
     "int4_matmul_t",
+    "int4_matmul_solution",
     "int4_repack_",
     "int4_unpack",
 ]
@@ -334,6 +335,82 @@ def _launch(kernel, launchers, key, grid, args, **constexprs):
     kernel[grid](*args, **constexprs, enable_fp_fusion = True)
 
 
+class _Int4Solution:
+    """Handle returned by ``int4_matmul_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<int4_solution {self.name}>"
+
+
+def int4_matmul_solution(device = None):
+    """Device solution selector for the INT4 packed matmul family (R-27).
+
+    Ascend NPU resolves to ``npu_int4_unpack_matmul``: the packed int4 weight is unpacked and
+    scaled with the pure-torch ``_int4_dequantize_npu``, then multiplied with a plain matmul
+    (performance-degraded vs the fused Triton GEMV / vLLM Marlin kernels, which have no Ascend
+    equivalent). Every other backend keeps the fused kernels (G5).
+    """
+    dev_type = torch.device(device).type if device is not None else (
+        torch.device("npu").type if torch.npu.is_available() else "cuda"
+    )
+    if dev_type == "npu":
+        return _Int4Solution("npu_int4_unpack_matmul")
+    return _Int4Solution("cuda_int4_fused")
+
+
+def _int4_dequantize_npu(packed, qs, dtype):
+    """Pure-torch INT4 unpack + groupwise scale/zero-point dequant for Ascend NPU (R-27).
+
+    Mirrors ``_unpack_tile3``: each int32 word holds ``pf = 32 // bits`` packed values (element j at
+    bits [j*bits, (j+1)*bits), stored as q + 2**(bits-1)); the group scale is ``S[row, group]`` and,
+    when asymmetric, the zero point nibble comes from ``Z[ceil(N/pf), G]`` (row nibble ``row % pf``).
+    """
+    N, K = qs.shape
+    bits = qs.bits
+    pf = 32 // bits
+    group = qs.group_size if qs.group_size > 0 else K
+    g_idx = qs.g_idx
+    mask = (1 << bits) - 1
+    P = packed.contiguous().view(torch.int32)
+    KP = P.shape[1]
+    # Ascend NPU cannot broadcast the shift operand in `words[..., None] >> shifts`; expand the words
+    # tile first (aclnnRightShift needs matching shapes) and then shift.
+    words_tile = P.unsqueeze(-1).expand(N, KP, pf).contiguous()
+    shifts = (torch.arange(pf, device = P.device) * bits).view(1, 1, pf)
+    q = ((words_tile >> shifts) & mask).reshape(N, KP * pf)[:, :K]  # [N, K]
+    rn = torch.arange(N, device = P.device)
+    cols = torch.arange(K, device = P.device)
+    if g_idx is not None:
+        # act-order: every column has its own group.
+        g = g_idx[cols]
+        scale = qs.scale[rn[:, None], g[None, :]]
+        if qs.zero_point is not None:
+            zw = qs.zero_point
+            z = (zw[rn // pf][:, g[None, :]] >> ((rn % pf) * bits)[:, None]) & mask
+            z = z.float()
+        else:
+            z = float(1 << (bits - 1))
+        w = (q.float() - z) * scale.float()
+    else:
+        # groupwise: one group per packed word (GROUP % pf == 0 on the host).
+        word_group = (cols // pf) // (group // pf)  # [K]
+        scale = qs.scale[rn[:, None], word_group[None, :]]  # [N, K]
+        if qs.zero_point is not None:
+            zw = qs.zero_point  # [ceil(N/pf), G]
+            z = (zw[rn // pf][:, word_group[None, :]] >> ((rn % pf) * bits)[:, None]) & mask
+            z = z.float()
+        else:
+            z = float(1 << (bits - 1))
+        w = (q.float() - z) * scale.float()
+    # compressed-tensors multiplies in the scale dtype, then casts: round the same way twice.
+    return w.to(qs.scale.dtype).to(dtype).view(N, K)
+
+
 def int4_dequantize(
     packed,
     qs,
@@ -341,6 +418,12 @@ def int4_dequantize(
     out = None,
 ):
     dtype = dtype or qs.dtype or torch.bfloat16
+    if packed.device.type == "npu":
+        # Ascend NPU (R-27): the fused Triton unpack kernel has no Ascend equivalent; unpack the
+        # int4 codes and apply the groupwise scale / zero point in pure torch (performance-degraded).
+        # The CUDA/ROCm Triton path below is left untouched (G5).
+        result = _int4_dequantize_npu(packed, qs, dtype)
+        return result if out is None else out.copy_(result)
     if qs.layout is not None:
         return _dequant_repacked(packed, qs, dtype, out)
     compiling = torch.compiler.is_compiling()
@@ -810,6 +893,11 @@ def int4_matmul(
     x2 = x.reshape(-1, shape[-1])
     M = x2.shape[0]
     N = qs.shape[0]
+    if x.device.type == "npu":
+        # Ascend NPU (R-27): unpack + dequant + matmul combination (no fused GEMV / Marlin).
+        W = _int4_dequantize_npu(packed, qs, x.dtype)
+        y = torch.matmul(x2, W.t(), out = None if out is None else out.view(M, N))
+        return y.view(*shape[:-1], N)
     if (
         M == 0
     ):  # Nothing to launch; the kernels reject a zero grid and the split below divides by M.

@@ -51,11 +51,39 @@ __all__ = [
     "int8_lora_fwd",
     "int8_lora_dgrad",
     "int8_lora_supported",
+    "int8_lora_solution",
     "reset_int8_lora_stats",
     "GROUP",
 ]
 
 GROUP = 128  # Hadamard block along the reduction dim of the forward GEMM
+
+
+class _Int8LoRASolution:
+    """Handle returned by ``int8_lora_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<int8_lora_solution {self.name}>"
+
+
+def int8_lora_solution(device = None):
+    """Device solution selector for the INT8 LoRA family (R-28).
+
+    Ascend NPU resolves to ``npu_int8_dequant_matmul``: the int8 weight is dequantized to 16-bit
+    (dequantize_weight) and multiplied with a plain matmul (performance-degraded vs the Triton
+    int8 GEMM, which has no Ascend equivalent). Every other backend keeps the Triton path (G5).
+    """
+    dev_type = torch.device(device).type if device is not None else (
+        torch.device("npu").type if torch.npu.is_available() else "cuda"
+    )
+    if dev_type == "npu":
+        return _Int8LoRASolution("npu_int8_dequant_matmul")
+    return _Int8LoRASolution("cuda_int8_triton")
 INT8_LORA_STATS = {
     "fwd": 0,
     "dgrad": 0,
@@ -699,6 +727,12 @@ def int8_lora_fwd(
     delta = None,
 ):
     """x [M, K] (16-bit) @ W.T (+ delta [M, N]) -> [M, N] in x.dtype, W = (wq * ws[:, None]) @ H.T."""
+    if x.device.type == "npu":
+        # Ascend NPU (R-28): no Triton int8 GEMM -> dequantize the int8 weight to 16-bit
+        # (dequantize_weight) and run a plain matmul (performance-degraded). CUDA path untouched (G5).
+        W = dequantize_weight(wq, ws, x.dtype)
+        out = torch.matmul(x, W.t())
+        return out if delta is None else out + delta
     xq, xs = quantize_x(x)
     return int8_lora_mm(xq, xs, wq, ws, delta, x)
 
@@ -718,6 +752,11 @@ def int8_lora_dgrad(
     """dy [M, N] (16-bit) @ W (+ delta [M, K]) -> [M, K] in dy.dtype. wqt: the cached wq.T (contiguous), else
     transposed here (1 byte per weight, a few percent of the GEMM)."""
     _count("dgrad")
+    if dy.device.type == "npu":
+        # Ascend NPU (R-28): dequantize + matmul combination for the input gradient.
+        W = dequantize_weight(wq, ws, dy.dtype)
+        out = torch.matmul(dy, W)
+        return out if delta is None else out + delta
     if wqt is None:
         wqt = _fp8.fp8_transpose(wq)
     dyq, dys = quantize_rows_scaled(dy, ws)

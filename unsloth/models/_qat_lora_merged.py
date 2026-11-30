@@ -154,6 +154,34 @@ def qat_lora_merged_weight(
         return _merged_fp32(W, A, B, scale).to(W.dtype if dtype is None else dtype)
 
 
+class _QatLoraSolution:
+    """Handle returned by ``qat_lora_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<qat_lora_solution {self.name}>"
+
+
+def qat_lora_solution(device = None):
+    """Device solution selector for the QAT int4 LoRA-merged family (R-16).
+
+    Ascend NPU resolves to ``npu_qat_lora_combo``: the merged weight (W + s B @ A) and its int4
+    fake-quant residual / quantized tail use the pure-torch combination (qat_lora_merged_weight /
+    _residual_eager / int4_residual's torch branch). The Triton fused residual kernel has no Ascend
+    equivalent (performance-degraded); the CUDA/ROCm fused path is preserved (G5).
+    """
+    dev_type = torch.device(device).type if device is not None else (
+        torch.device("npu").type if torch.npu.is_available() else "cuda"
+    )
+    if dev_type == "npu":
+        return _QatLoraSolution("npu_qat_lora_combo")
+    return _QatLoraSolution("cuda_qat_lora_fused")
+
+
 # Opaque custom ops, so a torch.compile region runs these eagerly, bit for bit what the export computes:
 # inductor otherwise fuses the 16-bit cast of the merged weight into the quantizer and skips its rounding
 # (torch._inductor.config.emulate_precision_casts is off), which moves weights across quantization steps.
