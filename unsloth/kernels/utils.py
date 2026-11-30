@@ -32,7 +32,7 @@ from ..device_type import (
 from ..bnb_availability import native_kernels_ready
 from ..rocm_build import is_rocm_torch as _is_rocm_torch
 from .indexing import long_indexing
-from .fp8 import weight_dequant, fp8_linear, can_use_fp8_rowwise_gemv, fp8_rowwise_gemv
+from .fp8 import weight_dequant, fp8_linear, can_use_fp8_rowwise_gemv, fp8_rowwise_gemv, fp8_linear_solution
 from .fp8 import _is_transposed_view as _nvfp4_is_transposed_view
 
 # Kill switch for the traced NVFP4 base GEMM routing in matmul_lora (0: the dense-dequantize order).
@@ -1620,6 +1620,15 @@ def fast_dequantize_solution(device = None):
     if dev_type == "npu":
         return _DequantSolution("npu_dequantize_combo")
     return _DequantSolution("bnb_dequantize")
+
+
+def fp8_solution(device = None):
+    """Device solution selector for the FP8 linear dispatch inside fast_linear_forward (R-10).
+
+    Delegates to ``fp8.fp8_linear_solution``: Ascend NPU resolves to ``npu_quant_matmul`` (torch
+    dequant + matmul combination); CUDA/ROCm keep the scaled_mm / Triton block kernels (G5).
+    """
+    return fp8_linear_solution(device)
 
 
 def _npu_fast_dequantize(W, quant_state = None, out = None, use_global_buffer = False, dtype = None):

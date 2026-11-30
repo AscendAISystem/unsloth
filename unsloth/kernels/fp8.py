@@ -23,6 +23,7 @@ from unsloth_zoo.utils import Version
 
 from .indexing import long_indexing
 from ..rocm_build import is_rocm_torch as _is_rocm_torch
+from ..device_type import DEVICE_TYPE
 from unsloth_zoo.log import logger
 from unsloth_zoo.temporary_patches.common import torch_compile
 
@@ -2946,12 +2947,99 @@ if not _fbgemm_block_installed():
 
 
 # Not torch.compiled, for the same reason as fp8_torch_block_quant_forward.
+class _FP8Solution:
+    """Handle returned by ``fp8_linear_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<fp8_solution {self.name}>"
+
+
+def fp8_linear_solution(device = None):
+    """Device solution selector for the FP8 linear family (R-10).
+
+    Ascend NPU resolves to ``npu_quant_matmul``: the fp8 weight is dequantized with the pure-torch
+    blockwise dequant and multiplied with a plain matmul (performance-degraded vs the CUDA
+    scaled_mm / Triton block kernels, which have no Ascend equivalent). Every other backend keeps
+    the CUDA/ROCm path (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _FP8Solution("npu_quant_matmul")
+    return _FP8Solution("cuda_scaled_mm")
+
+
+def _fp8_decode_bytes_npu(weight):
+    """Decode E4M3FN bytes (uint8 / float8 storage) to fp32 on Ascend NPU.
+
+    Ascend NPU has no float8 dtype, so FP8 weights live as raw uint8 bytes there. This is the
+    pure-torch mirror of the CUDA ``_e4m3fn_byte_to_float`` Triton decode (bias 7, exp 0
+    subnormal, 0x7F / 0xFF NaN, sign as a bit) and is bit-identical to it (R-10).
+    """
+    bi = weight.reshape(-1).to(torch.int32)
+    exp = (bi >> 3) & 15
+    man = bi & 7
+    normal = ((exp + 120) << 23) | (man << 20)
+    normal_f = normal.contiguous().view(torch.float32)
+    value = torch.where(exp == 0, man.to(torch.float32) * 0.001953125, normal_f)
+    nan_v = torch.full_like(value, float("nan"))
+    value = torch.where((bi & 127) == 127, nan_v, value)
+    signed = value.contiguous().view(torch.int32) | ((bi & 128) << 24)
+    return signed.contiguous().view(torch.float32).view(weight.shape)
+
+
+def _fp8_scale_npu(decoded, weight_scale, dtype):
+    """Apply an fp32 scale to a decoded fp32 weight on any device: per-tensor (0-d), row / column
+    ([m, 1] / [n, 1]) or block ([ceil(m / bm), ceil(n / bn)] with optional ``block_size``), mirroring
+    weight_dequant's three cases in pure torch (R-10)."""
+    s = weight_scale.float() if weight_scale.dtype != torch.float32 else weight_scale
+    if s.numel() == 1:
+        out = decoded * s
+    elif s.ndim == 2 and s.shape[1] == 1:
+        m, n = decoded.shape
+        if s.shape[0] == m:
+            out = decoded * s
+        elif s.shape[0] == n:
+            out = decoded * s.t()
+        else:
+            raise ValueError(f"Incompatible shapes {decoded.shape = }, {s.shape = }")
+    else:
+        block_m, block_n = getattr(s, "block_size", None) or [128, 128]
+        m, n = decoded.shape
+        s_full = s.repeat_interleave(block_m, 0)[:m].repeat_interleave(block_n, 1)[:, :n]
+        out = decoded * s_full
+    return out.to(dtype)
+
+
+def _fp8_dequant_npu(weight, weight_scale, dtype):
+    """FP8 weight -> dtype dequant on Ascend NPU (R-10): byte decode (when the weight is stored as
+    uint8 / float8 bytes) then scale expansion, all pure torch."""
+    if weight.dtype in (torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2):
+        decoded = _fp8_decode_bytes_npu(weight.view(torch.uint8) if weight.dtype != torch.uint8 else weight)
+    else:
+        decoded = weight.float()
+    return _fp8_scale_npu(decoded, weight_scale, dtype)
+
+
 def fp8_linear(
     X,
     weight,
     weight_scale,
     bias = None,
 ):
+    if X.device.type == "npu":
+        # Ascend NPU (R-10): the w8a8 block/rowwise fp8 GEMM kernels (Triton / torch._scaled_mm)
+        # have no Ascend equivalent; dequantize the fp8 weight (stored as uint8 bytes on NPU, since
+        # the float8 dtype is unsupported there) with the pure-torch byte decode + scale expansion
+        # and run a plain matmul. Block-scale 128x128 semantics are honored. Performance-degraded.
+        # The CUDA/ROCm GEMM path below is left untouched (G5).
+        Wd = _fp8_dequant_npu(weight, weight_scale, X.dtype)
+        out = torch_matmul(X, Wd.t())
+        return out if bias is None else out + bias
     # Transposed block view (LoRA_MLP backward's downW.t()): the block kernel re-orients rectangular scale grids
     # from the shapes, but a square grid (or non-square blocks) is ambiguous, so dequantize the stored layout.
     if (

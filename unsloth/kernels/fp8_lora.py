@@ -30,11 +30,14 @@ from typing import Optional
 
 import torch
 
+from ..device_type import DEVICE_TYPE
+
 __all__ = [
     "FP8_LORA_STATS",
     "Fp8LoRABaseState",
     "fp8_lora_fwd",
     "fp8_lora_dgrad",
+    "fp8_lora_solution",
     "quantize_tensorwise",
     "quantize_rowwise",
     "attach_fp8_lora_base",
@@ -522,11 +525,56 @@ def _fwd_fake(x, w8, w_inv):
     return x.new_empty((x.shape[0], w8.shape[0]))
 
 
+class _FP8LoRASolution:
+    """Handle returned by ``fp8_lora_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<fp8_lora_solution {self.name}>"
+
+
+def fp8_lora_solution(device = None):
+    """Device solution selector for the FP8 LoRA family (R-11).
+
+    Ascend NPU resolves to ``npu_fp8_lora_combo``: the fp8 base GEMM is dequantized with the
+    pure-torch weight_dequant and multiplied with a plain matmul, and the LoRA rank term is added
+    separately (performance-degraded vs the CUDA scaled_mm kernels, which have no Ascend
+    equivalent). Every other backend keeps the CUDA/ROCm path (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _FP8LoRASolution("npu_fp8_lora_combo")
+    return _FP8LoRASolution("cuda_fp8_lora")
+
+
+def _fp8_lora_dequant(w8, w_inv, dtype):
+    """Dequantize an fp8 [N, K] weight on Ascend NPU (R-11): w8 is stored as uint8 bytes there
+    (the float8 dtype is unsupported), decoded with the pure-torch E4M3FN byte decoder; w_inv is a
+    0-d tensorwise scale or a [1, N] rowwise scale, both broadcast over the [N, K] weight."""
+    from .fp8 import _fp8_decode_bytes_npu
+
+    if w8.dtype in (torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2):
+        decoded = _fp8_decode_bytes_npu(
+            w8.view(torch.uint8) if w8.dtype != torch.uint8 else w8
+        )
+    else:
+        decoded = w8.float()
+    return (decoded * w_inv).to(dtype)
+
+
 @_opaque_under_compile("fp8_lora_fwd", _fwd_fake)
 def fp8_lora_fwd(x: torch.Tensor, w8: torch.Tensor, w_inv: torch.Tensor) -> torch.Tensor:
     """x [M, K] (16-bit) @ dequant(w8 [N, K]).T -> [M, N] in x.dtype. w_inv: 0-d (tensorwise activations) or
     [1, N] (rowwise activations: the weight's tensorwise scale per output column)."""
     _count("fwd")
+    if x.device.type == "npu":
+        # Ascend NPU (R-11): no torch._scaled_mm / Triton fp8 GEMM -> dequant + matmul combination.
+        Wd = _fp8_lora_dequant(w8, w_inv, x.dtype)
+        return torch.matmul(x, Wd.t())
     out = None
     if w_inv.dim() == 2 and _rowwise_ok(x.dtype, x.device):
         x8, x_inv = quantize_rowwise(x, E4M3)
@@ -551,6 +599,11 @@ def fp8_lora_dgrad(
     (w_is_t) or the forward copy [N, K], transposed here by the square-tile kernel inside the op, never by an
     Inductor-generated fp8 transpose (those write corrupt bytes for non-square tile configs on sm89)."""
     _count("dgrad")
+    if dy.device.type == "npu":
+        # Ascend NPU (R-11): dequant + matmul combination for the input gradient.
+        w8t = w8 if w_is_t else fp8_transpose(w8)  # [K, N] cached / transposed copy
+        Wd = _fp8_lora_dequant(w8t.t(), w_inv, dy.dtype)  # dequant [N, K]
+        return torch.matmul(dy, Wd)
     w8t = w8 if w_is_t else fp8_transpose(w8)
     out = None
     if w_inv.dim() == 2 and _rowwise_ok(dy.dtype, dy.device):
@@ -644,6 +697,15 @@ def fp8_lora_accum(
     transpose_weight: bool,
 ) -> torch.Tensor:
     _count("dgrad" if backward else "fwd")
+    if x.device.type == "npu":
+        # Ascend NPU (R-11): dequant + matmul + LoRA-delta accumulation, pure torch. The CUDA path
+        # quantizes x to fp8 and runs scaled_mm; here the fp32 activations feed the GEMM directly
+        # (no activation quantization), so only the weight dequant scale applies to the raw product.
+        if transpose_weight:
+            w8 = fp8_transpose(w8)
+        Wd = _fp8_lora_dequant(w8, w_inv, torch.float32)  # [N, K]
+        raw = torch.matmul(x.float(), Wd.t())  # [M, N] fp32
+        return (raw * w_inv + delta.float()).to(delta.dtype)
     if transpose_weight:
         w8 = fp8_transpose(w8)
     if w_inv.dim() == 2:
