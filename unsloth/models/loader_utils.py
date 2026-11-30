@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from ..device_type import DEVICE_TYPE_TORCH, clean_gpu_cache
+from ..device_type import DEVICE_TYPE_TORCH, clean_gpu_cache, npu_is_available
 from ..fsdp2_launch import fsdp_version_from_env
 from ._cache_kwarg import get_cache_kwarg
 import hashlib
@@ -308,7 +308,21 @@ def deepspeed_zero3_device_map(device_map):
 
 
 def deepspeed_zero_stage():
-    """DeepSpeed ZeRO stage, else None. Unsloth loads before TrainingArguments, so `accelerate launch` env counts."""
+    """DeepSpeed ZeRO stage, else None on CUDA/CPU; 0 on Ascend NPU when DeepSpeed is not configured.
+
+    Unsloth loads before TrainingArguments, so `accelerate launch` env counts. On Ascend NPU
+    (R-48, 换配置) DeepSpeed 0.20+ 自带原生 NPU op_builder，未配置时解析为 stage 0（ZeRO 关闭）
+    而不是 None，保证 NPU 环境 stage 恒为合法值 0..3；CUDA/CPU 路径行为不变（未配置仍返回 None）。
+    """
+    stage = _deepspeed_zero_stage_resolve()
+    if stage is None and npu_is_available():
+        # Ascend NPU: no DeepSpeed config -> ZeRO stage 0 (disabled), a valid parse.
+        return 0
+    return stage
+
+
+def _deepspeed_zero_stage_resolve():
+    """Resolve the configured DeepSpeed ZeRO stage, else None (DeepSpeed not configured)."""
     try:
         from transformers.integrations.deepspeed import deepspeed_config
         config = deepspeed_config()
@@ -397,6 +411,10 @@ def sync_deepspeed_mixed_precision(args):
 
 def vlm_gradient_checkpointing_reentrant():
     """Only DDP needs non-reentrant (#3713); under ZeRO-3 non-reentrant fails torch's saved-tensor check."""
+    if npu_is_available() and deepspeed_zero_stage() == 0:
+        # Ascend NPU (R-48): stage 0 = DeepSpeed 未启用（换配置后的解析值），不视为 ZeRO 生效，
+        # 与 CUDA/CPU 未配置 DeepSpeed 时的判定保持一致。
+        return not is_distributed() or fsdp2_requested()
     return not is_distributed() or fsdp2_requested() or deepspeed_zero_stage() is not None
 
 
