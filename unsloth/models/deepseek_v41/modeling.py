@@ -172,7 +172,21 @@ def sparse_attn_reference(q, kv, attn_sink, topk_idxs, softmax_scale):
     return out.to(q.dtype)
 
 
+def _npu_available():
+    """Ascend NPU present and usable (R-47). ``torch.npu`` is absent on CUDA/CPU hosts."""
+    try:
+        npu = getattr(torch, "npu", None)
+        return npu is not None and bool(npu.is_available())
+    except Exception:
+        return False
+
+
 def _resolve_sparse_attn():
+    if _npu_available():
+        # R-47: unsloth_zoo's sparse_attn backends (attention-gym / Triton index-gather / flex) are
+        # CUDA-only kernels; the pure-torch reference implements the same kernel.py:311-403 contract
+        # exactly and runs on NPU. CUDA/ROCm keep the zoo kernel (G5).
+        return sparse_attn_reference
     if os.environ.get("UNSLOTH_DSV41_SPARSE_ATTN", "1") == "0":
         return sparse_attn_reference
     try:
@@ -184,6 +198,10 @@ def _resolve_sparse_attn():
 
 def _resolve_sparse_attn_window():
     # None (old unsloth_zoo or kill switch) falls back to window + compressed concat via sparse_attn.
+    if _npu_available():
+        # R-47: the zoo window kernel is CUDA/Triton; fall back to the window + compressed concat
+        # path through sparse_attn_reference. CUDA/ROCm keep the zoo kernel (G5).
+        return None
     if os.environ.get("UNSLOTH_DSV41_SPARSE_ATTN", "1") == "0":
         return None
     if os.environ.get("UNSLOTH_DSV41_SPARSE_ATTN_WINDOW", "1") == "0":

@@ -94,11 +94,29 @@ _TEXT_ONLY_KEYS = frozenset(
 _FLOAT_HEAD_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
+def _npu_available():
+    """Ascend NPU present and usable (R-47). ``torch.npu`` is absent on CUDA/CPU hosts."""
+    try:
+        npu = getattr(torch, "npu", None)
+        return npu is not None and bool(npu.is_available())
+    except Exception:
+        return False
+
+
 def fused_preference_loss_enabled():
+    if _npu_available():
+        # R-47: unsloth_zoo's fused preference-loss kernels (fused_linear_token_logps) are
+        # CUDA/Triton; NPU runs TRL's own unfused torch path instead. CUDA/ROCm keep the opt-in
+        # fused kernels (G5).
+        return False
     return os.environ.get("UNSLOTH_FUSED_PREFERENCE_LOSS", "0") == "1"
 
 
 def _zoo_kernels():
+    if _npu_available():
+        # R-47: the zoo fused preference-loss kernels are CUDA/Triton; None routes every caller
+        # to TRL's own unfused torch path. CUDA/ROCm keep the zoo kernels (G5).
+        return None
     try:
         from unsloth_zoo.fused_losses.preference_loss import (
             fused_linear_token_logps,

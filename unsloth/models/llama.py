@@ -2378,6 +2378,11 @@ def CausalLM_fast_forward(fast_forward_inference):
             if bsz * q_len <= 1024 and not RETURN_LOGITS:
                 # unsloth_fused_ce_loss calculates the best chunk size to reduce VRAM usage.
                 RETURN_LOGITS = False
+            # Ascend NPU (R-47): unsloth_fused_ce_loss is a zoo CUDA/Triton kernel; force the
+            # non-fused logits -> fast_cross_entropy_loss path (W22 dispatches F.cross_entropy
+            # on NPU). CUDA/ROCm keep the fused branch (G5).
+            if DEVICE_TYPE == "npu":
+                RETURN_LOGITS = True
 
             # A head bias or a live adapter on the head (the fused CE reads lm_head.weight alone) takes the
             # logits branch. Checked only with labels, so inference never pays for it.

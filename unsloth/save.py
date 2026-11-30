@@ -14,14 +14,34 @@ from unsloth_zoo.utils import Version
 from importlib.metadata import version as importlib_version
 from unsloth_zoo.hf_utils import dtype_from_config, HAS_TORCH_DTYPE
 from contextlib import ExitStack, contextmanager, nullcontext
-from unsloth_zoo.llama_cpp import (
-    convert_to_gguf,
-    quantize_gguf,
-    use_local_gguf,
-    install_llama_cpp,
-    check_llama_cpp,
-    _download_convert_hf_to_gguf,
-)
+
+# R-47: unsloth_zoo's llama.cpp (GGUF) backend is an external, CUDA-oriented dependency. Keep the
+# module importable when it is absent (e.g. an Ascend NPU host without llama.cpp), so importing
+# unsloth.save never fails on the zoo boundary; the real functions are used when present.
+try:
+    from unsloth_zoo.llama_cpp import (
+        convert_to_gguf,
+        quantize_gguf,
+        use_local_gguf,
+        install_llama_cpp,
+        check_llama_cpp,
+        _download_convert_hf_to_gguf,
+    )
+except Exception:  # unsloth_zoo without the llama.cpp backend
+
+    def _llama_cpp_unavailable(*args, **kwargs):
+        raise RuntimeError(
+            "Unsloth: GGUF export needs the unsloth_zoo llama.cpp backend, which is not "
+            "available on this install. Install it via `pip install --upgrade unsloth_zoo`."
+        )
+
+    @contextmanager
+    def use_local_gguf(*args, **kwargs):
+        _llama_cpp_unavailable()
+        yield
+    convert_to_gguf = quantize_gguf = install_llama_cpp = check_llama_cpp = (
+        _download_convert_hf_to_gguf
+    ) = _llama_cpp_unavailable
 
 try:
     from unsloth_zoo.llama_cpp import LLAMA_CPP_DEFAULT_DIR, IS_WINDOWS
