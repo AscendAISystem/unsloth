@@ -9179,18 +9179,26 @@ def _restore_dispatch_state(root, snapshot) -> None:
 
 
 def _offload_model_for_quantize_subprocess(model):
-    """Best-effort: move the model's weights off the GPU before the quantized export loads its own copy from disk, so the GPUs need not hold both. Returns an opaque token for ``_restore_model_after_quantize_subprocess`` (None if nothing moved). A single-device CUDA/XPU model goes ``.to("cpu")`` and is restored with ``.to(device)``. An accelerate-dispatched model (a multi-GPU ``device_map`` shard) has its hooks removed and is moved to CPU, restored by replaying the dispatch: a plain ``.to("cpu")`` is invalid there, which is why the old single-device-only move left every GPU holding a full copy. A map spilling to CPU is still released, but disk/meta targets are left alone, since accelerate keeps those parameters off the model and moving would materialize the whole checkpoint. Quantized (bnb) models are attempted too rather than skipped, because Unsloth exports load 4-bit by DEFAULT and skipping them left a shard on every GPU. transformers refuses ``.to()`` for some bitsandbytes builds and that refusal raises before anything moves, so the failure path restores the model and returns None, the old behaviour."""
+    """Best-effort: move the model's weights off the GPU before the quantized export loads its own copy from disk, so the GPUs need not hold both. Returns an opaque token for ``_restore_model_after_quantize_subprocess`` (None if nothing moved). A single-device CUDA/XPU/NPU model goes ``.to("cpu")`` and is restored with ``.to(device)``. An accelerate-dispatched model (a multi-GPU ``device_map`` shard) has its hooks removed and is moved to CPU, restored by replaying the dispatch: a plain ``.to("cpu")`` is invalid there, which is why the old single-device-only move left every GPU holding a full copy. A map spilling to CPU is still released, but disk/meta targets are left alone, since accelerate keeps those parameters off the model and moving would materialize the whole checkpoint. Quantized (bnb) models are attempted too rather than skipped, because Unsloth exports load 4-bit by DEFAULT and skipping them left a shard on every GPU. transformers refuses ``.to()`` for some bitsandbytes builds and that refusal raises before anything moves, so the failure path restores the model and returns None, the old behaviour. Ascend NPU (R-49, 换配置): the same offload is applied so an NPU export does not hold the model and the subprocess copy at once; CUDA/XPU paths are unchanged."""
     try:
+        def _is_npu_available():
+            """Ascend NPU present and usable (R-49): torch.npu may be absent on CUDA/CPU hosts."""
+            return hasattr(torch, "npu") and bool(torch.npu.is_available())
+
         _has_xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
-        if not ((torch.cuda.is_available() or _has_xpu) and hasattr(model, "parameters")):
+        _has_npu = _is_npu_available()
+        if not (
+            (torch.cuda.is_available() or _has_xpu or _has_npu)
+            and hasattr(model, "parameters")
+        ):
             return None
         device_map = getattr(model, "hf_device_map", None)
         if device_map:
             targets = {str(v).lower() for v in device_map.values()}
             # A cpu spill is safe to move, being in host RAM; disk/meta is not, since those parameters are off the model and .to("cpu") would materialize the whole checkpoint.
-            if not all(t.isdigit() or t.startswith(("cuda", "xpu")) or t == "cpu" for t in targets):
+            if not all(t.isdigit() or t.startswith(("cuda", "xpu", "npu")) or t == "cpu" for t in targets):
                 return None
-            if not any(t.isdigit() or t.startswith(("cuda", "xpu")) for t in targets):
+            if not any(t.isdigit() or t.startswith(("cuda", "xpu", "npu")) for t in targets):
                 return None  # nothing on an accelerator: no GPU memory to reclaim
             from accelerate.hooks import remove_hook_from_submodules
 
@@ -9216,7 +9224,7 @@ def _offload_model_for_quantize_subprocess(model):
                 _drop_accelerator_tied_param_cache(snapshot)
             return ("dispatch", dict(device_map))
         devices = {str(p.device) for p in model.parameters()}
-        if len(devices) == 1 and next(iter(devices)).startswith(("cuda", "xpu")):
+        if len(devices) == 1 and next(iter(devices)).startswith(("cuda", "xpu", "npu")):
             device = next(model.parameters()).device
             try:
                 model.to("cpu")
