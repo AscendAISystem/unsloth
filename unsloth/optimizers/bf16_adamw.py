@@ -340,6 +340,43 @@ def _cpu_update(p, g, m, v, step, lr, seed, offset, beta1, beta2, eps, weight_de
     p.copy_(torch.where(special, bits, rounded).view(torch.float32))
 
 
+class _BF16Solution:
+    """Handle returned by ``adamw_bf16_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<adamw_bf16_solution {self.name}>"
+
+
+def adamw_bf16_solution(device = None):
+    """Device solution selector for AdamWBF16 (R-14).
+
+    Ascend NPU resolves to ``npu_adamw``: BF16 params + FP32 moments are stepped by the plain
+    FP32 math in ``_npu_update`` (torch_npu keeps BF16 params + FP32 moment state natively; the
+    Triton stochastic-rounding kernel issues NVIDIA PTX, so NPU runs the equivalent FP32 AdamW
+    math without random rounding). CUDA keeps the Triton kernel, CPU keeps the FP32 + stochastic
+    rounding path (G5, GPU/CPU branches preserved).
+    """
+    dev_type = (
+        torch.device(device).type
+        if device is not None
+        else (
+            "npu"
+            if getattr(torch, "npu", None) is not None and torch.npu.is_available()
+            else "cuda"
+        )
+    )
+    if dev_type == "npu":
+        return _BF16Solution("npu_adamw")
+    if dev_type == "cpu":
+        return _BF16Solution("cpu_adamw")
+    return _BF16Solution("triton_adamw")
+
+
 def _moment_like(value, p):
     if not _is_dtensor(p):
         if _is_dtensor(value):

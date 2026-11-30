@@ -79,9 +79,23 @@ def _parse_optim_args(optim_args):
     return parsed
 
 
+def _is_npu_available():
+    if not hasattr(torch, "npu"):
+        return False
+    try:
+        return bool(torch.npu.is_available())
+    except Exception:
+        return False
+
+
 def _get_flash_adamw_class():
     global _FLASH_ADAMW_CLASS
     if _FLASH_ADAMW_CLASS is not None:
+        return _FLASH_ADAMW_CLASS
+    if _is_npu_available():
+        # R-46: flashoptim's Triton kernels are NVIDIA-CUDA only; substitute torch.optim.AdamW on NPU
+        # (same hyperparameters flow through, no flashoptim import needed).
+        _FLASH_ADAMW_CLASS = torch.optim.AdamW
         return _FLASH_ADAMW_CLASS
     try:
         import flashoptim
@@ -392,6 +406,24 @@ def _deepspeed_offloads_optimizer(args):
 
 def get_flash_adamw_cls_and_kwargs(args):
     global _announced
+    if _is_npu_available():
+        # R-46: FlashAdamW's Triton kernels are NVIDIA-CUDA only. On NPU substitute torch.optim.AdamW
+        # (标准 AdamW，接收相同 lr/betas/eps），GPU 分支保留（G5）。
+        optimizer_kwargs = {
+            "lr": args.learning_rate,
+            "betas": (args.adam_beta1, args.adam_beta2),
+            "eps": args.adam_epsilon,
+        }
+        weight_decay = getattr(args, "weight_decay", None)
+        if weight_decay is not None:
+            optimizer_kwargs["weight_decay"] = weight_decay
+        if not _announced:
+            _announced = True
+            print(
+                "Unsloth: optim = 'adamw_flash' on Ascend NPU uses torch.optim.AdamW "
+                "(flashoptim's Triton kernels are CUDA-only)."
+            )
+        return torch.optim.AdamW, optimizer_kwargs
     # flashoptim supports only Linux with NVIDIA CUDA; ROCm also reports torch.cuda.is_available().
     if (
         not torch.cuda.is_available()

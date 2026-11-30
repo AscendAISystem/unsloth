@@ -24,6 +24,7 @@ search, keeping the first moment's sign.
 The step count and the learning rate are scalar arguments (as in bitsandbytes), or, for CUDA graph
 capture, read from device tensors (CAPTURABLE). Imported lazily on the first step on a GPU."""
 
+import math
 import os
 
 import torch
@@ -563,6 +564,125 @@ def _no_temporary_in_capture(step, lr):
         )
 
 
+def _nearest_code(qmap, x):
+    """Nearest code index in a 256-entry code table (for requantization)."""
+    return (x.unsqueeze(-1) - qmap.view(1, 1, -1)).abs().argmin(dim = -1)
+
+
+def _adam_8bit_blockwise_step_npu(
+    p,
+    g,
+    state1,
+    state2,
+    qmap1,
+    qmap2,
+    absmax1,
+    absmax2,
+    step,
+    lr,
+    beta1,
+    beta2,
+    eps,
+    weight_decay,
+    gnorm_scale,
+):
+    """NPU fallback for 8-bit blockwise Adam (R-13): dequantize the uint8 state, run the same
+    bitsandbytes AdamW math in fp32, requantize against the new per-block absmax. The Triton
+    kernels above emit NVIDIA PTX (inline asm), so on Ascend NPU this torch combination replaces
+    them (functionally equivalent order, IEEE ops, no PTX fast-math; performance-degraded vs the
+    fused kernel). GPU / CPU keep the Triton kernels (G5)."""
+    n = p.numel()
+    if n == 0:
+        return
+    BLOCK = BLOCKSIZE
+    blocks = -(n // -BLOCK)
+    device = p.device
+    pad = blocks * BLOCK - n
+
+    def _pad_flat(x, fill, dtype = None):
+        flat = x.reshape(-1).to(dtype) if dtype is not None else x.reshape(-1)
+        if pad:
+            flat = torch.nn.functional.pad(flat, (0, pad), value = fill)
+        return flat
+
+    pf = _pad_flat(p.float(), 0.0).view(blocks, BLOCK)
+    gf = _pad_flat(g.float(), 0.0).view(blocks, BLOCK) * gnorm_scale
+    c1 = _pad_flat(state1.to(torch.int64), 128).view(blocks, BLOCK)
+    c2 = _pad_flat(state2.to(torch.int64), 0).view(blocks, BLOCK)
+    # absmax is per-block (one entry per 256-element block), not per element: no padding.
+    a1 = absmax1.float().reshape(blocks)
+    a2 = absmax2.float().reshape(blocks)
+    q1 = qmap1.float()
+    q2 = qmap2.float()
+    s1 = q1[c1] * a1.view(blocks, 1)
+    s2 = q2[c2] * a2.view(blocks, 1)
+    finite = (gf == gf) & (gf.abs() != float("inf"))
+    s1 = beta1 * s1 + (1 - beta1) * gf
+    s2 = beta2 * s2 + (1 - beta2) * gf * gf
+    s1 = torch.where(finite, s1, torch.zeros_like(s1))
+    s2 = torch.where(finite, s2, torch.zeros_like(s2))
+    new1 = s1.abs().amax(dim = 1, keepdim = True)
+    new2 = s2.abs().amax(dim = 1, keepdim = True)
+    t = float(step)
+    correction1 = 1.0 - beta1**t
+    correction2 = math.sqrt(1.0 - beta2**t)
+    step_size = -lr * correction2 / correction1
+    denom = s2.sqrt() + correction2 * eps
+    p_new = pf + step_size * (s1 / denom)
+    if weight_decay > 0:
+        p_new = p_new * (1.0 - lr * weight_decay)
+    p_new = torch.where(finite, p_new, pf)
+    p.copy_(p_new.reshape(-1)[:n].to(p.dtype))
+    n1 = (s1 / new1.clamp_min(1e-30)).clamp(-1, 1)
+    n2 = (s2 / new2.clamp_min(1e-30)).clamp(0, 1)
+    code1 = _nearest_code(q1, n1)
+    code2 = _nearest_code(q2, n2)
+    state1.copy_(code1.reshape(-1)[:n].to(torch.uint8))
+    state2.copy_(code2.reshape(-1)[:n].to(torch.uint8))
+    absmax1.copy_(new1.reshape(-1))
+    absmax2.copy_(new2.reshape(-1))
+
+
+def _adam_32bit_step_npu(
+    p,
+    g,
+    state1,
+    state2,
+    step,
+    lr,
+    beta1,
+    beta2,
+    eps,
+    weight_decay,
+    gnorm_scale,
+):
+    """NPU fallback for 32-bit Adam (R-13): fp32 states need no dequant, run the bitsandbytes
+    AdamW math in fp32 directly (same order as the Triton kernel; G5 keeps GPU/CPU on Triton)."""
+    n = p.numel()
+    if n == 0:
+        return
+    gf = g.float() * gnorm_scale
+    s1 = state1.float()
+    s2 = state2.float()
+    finite = (gf == gf) & (gf.abs() != float("inf"))
+    s1 = beta1 * s1 + (1 - beta1) * gf
+    s2 = beta2 * s2 + (1 - beta2) * gf * gf
+    s1 = torch.where(finite, s1, torch.zeros_like(s1))
+    s2 = torch.where(finite, s2, torch.zeros_like(s2))
+    t = float(step)
+    correction1 = 1.0 - beta1**t
+    correction2 = math.sqrt(1.0 - beta2**t)
+    step_size = -lr * correction2 / correction1
+    denom = s2.sqrt() + correction2 * eps
+    p_new = p.float() + step_size * (s1 / denom)
+    if weight_decay > 0:
+        p_new = p_new * (1.0 - lr * weight_decay)
+    p_new = torch.where(finite, p_new, p.float())
+    p.copy_(p_new.to(p.dtype))
+    state1.copy_(s1)
+    state2.copy_(s2)
+
+
 def adam_8bit_blockwise_step(
     p,
     g,
@@ -586,6 +706,25 @@ def adam_8bit_blockwise_step(
     _check(p, g, state1, state2, qmap1, qmap2, absmax1, absmax2, step, lr)
     n = p.numel()
     if n == 0:
+        return
+    if p.device.type == "npu":
+        _adam_8bit_blockwise_step_npu(
+            p,
+            g,
+            state1,
+            state2,
+            qmap1,
+            qmap2,
+            absmax1,
+            absmax2,
+            step,
+            lr,
+            float(beta1),
+            float(beta2),
+            float(eps),
+            float(weight_decay),
+            float(gnorm_scale),
+        )
         return
     blocks = -(n // -BLOCKSIZE)
     capturable = torch.is_tensor(step) or torch.is_tensor(lr)
@@ -644,6 +783,21 @@ def adam_32bit_step(
     _check(p, g, state1, state2, step, lr)
     n = p.numel()
     if n == 0:
+        return
+    if p.device.type == "npu":
+        _adam_32bit_step_npu(
+            p,
+            g,
+            state1,
+            state2,
+            step,
+            lr,
+            float(beta1),
+            float(beta2),
+            float(eps),
+            float(weight_decay),
+            float(gnorm_scale),
+        )
         return
     capturable = torch.is_tensor(step) or torch.is_tensor(lr)
     if capturable:
@@ -860,7 +1014,12 @@ except Exception:  # an older torch without custom_op support: compiled callers 
 
 def compiled_safe_8bit_step(*args):
     """adam_8bit_blockwise_step through the opaque op when traced (scalar step / lr only)."""
-    if torch.compiler.is_compiling() and not (torch.is_tensor(args[8]) or torch.is_tensor(args[9])):
+    if (
+        torch.compiler.is_compiling()
+        and not (torch.is_tensor(args[8]) or torch.is_tensor(args[9]))
+        and getattr(args[0], "device", None) is not None
+        and args[0].device.type == "cuda"
+    ):
         ops = getattr(torch.ops, _OPS_NS, None)
         if ops is not None and hasattr(ops, "adam8bit_blockwise_step"):
             return ops.adam8bit_blockwise_step(*args)
@@ -868,7 +1027,12 @@ def compiled_safe_8bit_step(*args):
 
 
 def compiled_safe_32bit_step(*args):
-    if torch.compiler.is_compiling() and not (torch.is_tensor(args[4]) or torch.is_tensor(args[5])):
+    if (
+        torch.compiler.is_compiling()
+        and not (torch.is_tensor(args[4]) or torch.is_tensor(args[5]))
+        and getattr(args[0], "device", None) is not None
+        and args[0].device.type == "cuda"
+    ):
         ops = getattr(torch.ops, _OPS_NS, None)
         if ops is not None and hasattr(ops, "adam32bit_step"):
             return ops.adam32bit_step(*args)

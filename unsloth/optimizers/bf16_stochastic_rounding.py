@@ -560,7 +560,7 @@ def _tracked(p, dtensor = False):
         and local.dtype == torch.bfloat16
         and local.layout == torch.strided
         and local.is_contiguous()
-        and local.device.type in ("cuda", "cpu", "xpu")
+        and local.device.type in ("cuda", "cpu", "xpu", "npu")
     )
 
 
