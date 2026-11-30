@@ -1324,9 +1324,20 @@ _NATIVE_BEATS_XFORMERS = _native_beats_xformers(
 )
 
 
-def select_attention_backend(use_varlen: bool = False, dropout_p: float = 0.0) -> str:
-    """Return attention backend based on availability / priority order."""
+def select_attention_backend(use_varlen: bool = False, dropout_p: float = 0.0, device = None) -> str:
+    """Return attention backend based on availability / priority order.
 
+    `device` (optional) explicitly routes for a device type ('npu', 'cuda', a torch.device ...).
+    Ascend NPU (R-36): SDPA is always selected — flash / xformers have no NPU kernels, so their
+    branches are skipped while the CUDA / ROCm selection below is preserved (G5).
+    """
+    if device is not None:
+        dev_type = device if isinstance(device, str) else getattr(device, "type", None)
+        if dev_type == "npu":
+            return SDPA
+    if DEVICE_TYPE == "npu":
+        # Ascend NPU (R-36): no flash / xformers kernels; SDPA is the NPU attention path.
+        return SDPA
     if _ring_attention_active():
         if use_varlen:
             raise ValueError(

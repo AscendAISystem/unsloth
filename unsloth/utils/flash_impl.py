@@ -51,6 +51,10 @@ _BLACKWELL_AUTO_MIN_MEAN_DOC_LEN = 1024
 
 
 def _requested():
+    # Ascend NPU (C01): FA3 / FA4 have no NPU kernels, so any impl request (auto / off / fa3 / fa4)
+    # resolves to off and attention falls back to SDPA.
+    if _npu_active():
+        return None
     value = os.environ.get(_ENV, "auto").strip().lower()
     if value in ("", "auto", "1", "on", "true"):
         return "auto"
