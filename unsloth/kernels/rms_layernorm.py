@@ -20,6 +20,7 @@ from .utils import calculate_settings, long_indexing, norm_num_warps, torch_gpu_
 from . import triton_launch
 from . import utils as _kernel_utils
 from .triton_launch import launch
+from ..device_type import DEVICE_TYPE
 
 
 @triton.jit
@@ -1136,6 +1137,62 @@ def _fast_rms_layernorm_untraced(
     return Fast_RMS_Layernorm.apply(X, W, eps, gemma, save_output, reuse_grad)
 
 
+class Fast_RMS_Layernorm_NPU(torch.autograd.Function):
+    """RMSNorm on Ascend NPU via ``torch_npu.npu_rms_norm`` + ``npu_rms_norm_backward``.
+
+    The CUDA/ROCm Triton path above is left untouched (G5). Gemma's ``W + 1`` scaling is
+    folded into the gamma argument so one fused kernel covers the plain and Gemma variants.
+    """
+
+    @staticmethod
+    def forward(ctx, X, W, eps, gemma, train_w):
+        shape = X.shape
+        dim = shape[-1]
+        X2 = X.reshape(-1, dim).contiguous()
+        import torch_npu
+
+        weight = (W + 1.0) if gemma else W
+        weight = weight.contiguous()
+        Y, rstd = torch_npu.npu_rms_norm(X2, weight, float(eps))
+        ctx.gemma = gemma
+        ctx.train_w = bool(train_w)
+        ctx.save_for_backward(X2, weight, rstd)
+        return Y.view(*shape)
+
+    @staticmethod
+    def backward(ctx, dY):
+        X2, weight, rstd = ctx.saved_tensors
+        dim = X2.shape[-1]
+        dY2 = dY.reshape(-1, dim).contiguous()
+        dX, dW = torch.ops.npu.npu_rms_norm_backward(dY2, X2, weight, rstd)
+        return dX.view(*dY.shape), (dW if ctx.train_w else None), None, None, None
+
+
+class _RMSNormSolution:
+    """Handle returned by ``rms_layernorm_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<rms_norm_solution {self.name}>"
+
+
+def rms_layernorm_solution(device = None):
+    """Device solution selector for the RMSNorm family.
+
+    ``device`` may be a torch.device / string / index; it defaults to the process
+    accelerator. Ascend NPU resolves to the fused ``npu_rms_norm``; every other backend
+    keeps the Triton kernel path, so CUDA/ROCm behaviour is unchanged.
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        return _RMSNormSolution("npu_rms_norm")
+    return _RMSNormSolution("triton_rms_norm")
+
+
 def fast_rms_layernorm(
     layernorm,
     X: torch.Tensor,
@@ -1147,6 +1204,8 @@ def fast_rms_layernorm(
     eps: float = (
         layernorm.variance_epsilon if hasattr(layernorm, "variance_epsilon") else layernorm.eps
     )
+    if X.device.type == "npu":
+        return Fast_RMS_Layernorm_NPU.apply(X, W, eps, gemma, W.requires_grad)
     if not torch.compiler.is_compiling():
         return Fast_RMS_Layernorm.apply(X, W, eps, gemma, save_output, reuse_grad)
     if (

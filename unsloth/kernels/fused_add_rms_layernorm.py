@@ -65,7 +65,7 @@ def _rows(X):
 def fast_add_rms_layernorm_inference_ok(X, residual, weight):
     return (
         FUSED_ADD_RMSNORM
-        and X.device.type == "cuda"
+        and X.device.type in ("cuda", "npu")  # npu: torch_npu fused Add+RMSNorm (R-24)
         and residual.shape == X.shape
         and residual.device == X.device
         and weight.device == X.device
@@ -78,6 +78,24 @@ def fast_add_rms_layernorm_inference_ok(X, residual, weight):
     )
 
 
+def _fast_add_rms_layernorm_npu(X, residual, weight, eps, add):
+    """Ascend NPU: fused residual add + RMSNorm via torch_npu.npu_add_rms_norm (R-24).
+
+    Mirrors the Triton semantics: ``residual = X + residual`` (``add=False``: ``residual = X``),
+    then ``X = RMSNorm(residual) * weight`` in place. Returns X.
+    """
+    import torch_npu
+
+    if add:
+        y, _, rnew = torch_npu.npu_add_rms_norm(X, residual, weight, float(eps))
+    else:
+        zeros = torch.zeros_like(residual)
+        y, _, rnew = torch_npu.npu_add_rms_norm(X, zeros, weight, float(eps))
+    X.copy_(y)
+    residual.copy_(rnew)
+    return X
+
+
 def fast_add_rms_layernorm_inference(
     X,
     residual,
@@ -87,6 +105,8 @@ def fast_add_rms_layernorm_inference(
 ):
     """Decode step: residual = X + residual (rounded to X's dtype; add = False: residual = X),
     then X = RMSNorm(residual) * weight in place. Returns X. No autograd."""
+    if X.device.type == "npu":
+        return _fast_add_rms_layernorm_npu(X, residual, weight, eps, add)
     n_cols = X.shape[-1]
     BLOCK_SIZE, num_warps = _settings(n_cols)
     device = X.device

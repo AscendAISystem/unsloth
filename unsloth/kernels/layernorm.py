@@ -412,6 +412,9 @@ def fast_layernorm(layernorm, X):
     W = layernorm.weight
     bias = layernorm.bias
     eps = layernorm.variance_epsilon if hasattr(layernorm, "variance_epsilon") else layernorm.eps
+    if X.device.type == "npu":
+        # Ascend NPU: torch native layer_norm (fused, differentiable); the Triton kernel is CUDA/ROCm only.
+        return torch.nn.functional.layer_norm(X, (X.shape[-1],), W, bias, eps)
     out = Fast_Layernorm.apply(X, W, bias, eps)
     return out
 
