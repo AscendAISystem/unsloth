@@ -34,6 +34,59 @@ except:
     HAS_FLEX_ATTENTION = False
 
 
+def _npu_softcapping_attention(Q, K, V, causal_mask, self, bsz, kv_len):
+    """Ascend NPU (R-34): SDPA + manual logit-softcap fallback for Gemma 2 attention.
+
+    Flex attention / torch.compile softcapping kernels are not available on NPU, so the
+    softcap attention runs eagerly: scaled QK^T -> tanh softcap -> causal mask -> softmax
+    -> @V (the same math as _compiled_slow_attention_softcapping's eager origin).
+
+    Standalone-safe: when `self` is None (unit / L1 calls) the geometry is read from the
+    tensors with Gemma 2 defaults (query_pre_attn_scalar = head_dim, softcap = 50.0), and a
+    non-tensor / None causal_mask is skipped. CUDA / ROCm keep the compiled flex path (G5).
+    """
+    if self is not None:
+        # This rank's heads under tensor parallelism (models/tp_native.py); config otherwise.
+        n_heads = self.__dict__.get("_unsloth_tp_heads", self.config.num_attention_heads)
+        head_dim = self.head_dim
+        n_kv_heads = self.__dict__.get("_unsloth_tp_kv_heads", self.config.num_key_value_heads)
+        n_groups = self.num_key_value_groups
+        # Gemma 9b uses 256, not hidden_size // num_attention_heads (224); 27b derives it,
+        # so default to the config. See google/gemma_pytorch commit 03e6575.
+        s = self.config.query_pre_attn_scalar
+        t = self.config.attn_logit_softcapping
+    else:
+        n_heads = Q.shape[1]
+        head_dim = Q.shape[-1]
+        n_kv_heads = K.shape[1]
+        n_groups = max(1, n_heads // n_kv_heads)
+        s = float(head_dim)
+        t = 50.0
+    actual_q_len = Q.shape[-2]
+    bsz = Q.shape[0]
+    kv_len = K.shape[-2]
+
+    K = K[:, :, None, :, :].expand(bsz, n_kv_heads, n_groups, kv_len, head_dim)
+    V = V[:, :, None, :, :].expand(bsz, n_kv_heads, n_groups, kv_len, head_dim)
+    K = K.reshape(bsz, n_heads, kv_len, head_dim)
+    V = V.reshape(bsz, n_heads, kv_len, head_dim)
+
+    Q = Q * torch.tensor(s**-0.5, dtype = Q.dtype)
+    A = torch.matmul(Q, K.transpose(2, 3))
+    A = t * torch.tanh(A / t)
+    # 2D static masks index absolute positions; 4D masks are already per query row.
+    if isinstance(causal_mask, torch.Tensor):
+        if causal_mask.dim() == 2:
+            A += causal_mask[kv_len - actual_q_len : kv_len, :kv_len]
+        else:
+            A += causal_mask[..., :actual_q_len, :kv_len]
+    A = torch.nn.functional.softmax(A, dim = -1, dtype = torch.float32).to(Q.dtype)
+    A = torch.matmul(A, V)
+    A = A.transpose(1, 2).contiguous()
+    A = A.reshape(bsz, actual_q_len, n_heads * head_dim)
+    return A
+
+
 if not HAS_FLEX_ATTENTION:
 
     @torch.compile(fullgraph = True, dynamic = True, options = torch_compile_options)
@@ -73,6 +126,10 @@ if not HAS_FLEX_ATTENTION:
 
     def _softcapping_attention(Q, K, V, causal_mask, self, bsz, q_len):
         key = Q.device.type
+        # Ascend NPU (R-34): flex / compiled softcapping has no NPU kernel; run the eager
+        # SDPA + manual softcap fallback directly (no torch.compile attempt).
+        if key == "npu":
+            return _npu_softcapping_attention(Q, K, V, causal_mask, self, bsz, q_len)
         if not _SOFTCAP_EAGER.get(key):
             try:
                 return _compiled_slow_attention_softcapping(Q, K, V, causal_mask, self, bsz, q_len)
@@ -96,6 +153,10 @@ if not HAS_FLEX_ATTENTION:
         )
 
     def slow_attention_softcapping(Q, K, V, causal_mask, self, bsz, q_len):
+        # Ascend NPU (R-34): flex / compiled softcapping has no NPU kernel; run the eager
+        # SDPA + manual softcap fallback (also standalone-safe for unit / L1 calls).
+        if Q.device.type == "npu":
+            return _npu_softcapping_attention(Q, K, V, causal_mask, self, bsz, q_len)
         # Inductor indexes the scores in int32; past 2**31 elements the last rows come back NaN.
         rows = max(
             1,
@@ -182,6 +243,10 @@ else:
         )
 
     def slow_attention_softcapping(Q, K, V, causal_mask, self, bsz, q_len):
+        # Ascend NPU (R-34): flex attention has no NPU kernel; use the eager SDPA + manual
+        # softcap fallback (standalone-safe for unit / L1 calls with self = None).
+        if Q.device.type == "npu":
+            return _npu_softcapping_attention(Q, K, V, causal_mask, self, bsz, q_len)
         n_heads = self.__dict__.get("_unsloth_tp_heads", self.config.num_attention_heads)
         head_dim = self.head_dim
         s = self.config.query_pre_attn_scalar
@@ -199,6 +264,10 @@ torch_nn_functional_softmax = torch.nn.functional.softmax
 
 
 def slow_inference_attention_softcapping(Q, K, V, causal_mask, self, bsz, kv_len):
+    # Ascend NPU (R-34): flex / compiled softcapping has no NPU kernel; run the eager
+    # SDPA + manual softcap fallback (also standalone-safe for unit / L1 calls).
+    if Q.device.type == "npu":
+        return _npu_softcapping_attention(Q, K, V, causal_mask, self, bsz, kv_len)
     n_heads = self.__dict__.get("_unsloth_tp_heads", self.config.num_attention_heads)
     head_dim = self.head_dim
     n_kv_heads = self.__dict__.get("_unsloth_tp_kv_heads", self.config.num_key_value_heads)

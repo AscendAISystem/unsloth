@@ -110,6 +110,10 @@ def _gemma2_flash_decode(Q, K_cache, V_cache, kv_seq_len, leftpad, scale, softca
 
 
 def _flash_decode_usable(config, hidden_states, attention_mask):
+    # Ascend NPU (R-34): flash-attn with-kvcache has no NPU kernel; the manual SDPA +
+    # softcap decode path (Gemma2Attention_fast_forward_inference below) handles NPU.
+    if DEVICE_TYPE == "npu":
+        return False
     if not _FLASH_DECODE or hidden_states.dtype not in (torch.float16, torch.bfloat16):
         return False
     if attention_mask is not None and attention_mask.dim() != 2:
