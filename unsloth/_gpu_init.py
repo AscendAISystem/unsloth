@@ -279,6 +279,49 @@ except ModuleNotFoundError:
 except:
     raise
 
+# ── Ascend NPU global API overlay ───────────────────────────────────────────
+# On an Ascend host, `torch_npu.contrib.transfer_to_npu` globally remaps
+# torch.cuda.* / torch.cuda.amp.* / torch.Tensor.cuda / torch.nn.Module.cuda /
+# `device=` defaults / torch.distributed backend (nccl -> hccl) onto their NPU
+# equivalents. Importing the module performs the patching; Python's module cache
+# makes re-imports (from __init__ and here) idempotent. Guarded so CUDA / ROCm /
+# XPU / CPU hosts keep their native torch.cuda untouched (G5: no CUDA branch is
+# removed — the overlay only applies when torch.npu is genuinely usable, opt out
+# with UNSLOTH_TRANSFER_TO_NPU=0). After the overlay we restore the real
+# torch.cuda.is_available probe: transfer_to_npu answers True there (delegating to
+# torch.npu), which would mislead unsloth's device detection into "cuda" on an
+# NPU-only host; the true answer (False here, the real value on a dual host) keeps
+# get_device_type() on "npu" and stops CUDA-only branches running on NPU.
+def _maybe_apply_transfer_to_npu():
+    if os.environ.get("UNSLOTH_TRANSFER_TO_NPU", "1") == "0":
+        return False
+    try:
+        if getattr(torch, "_unsloth_transfer_to_npu_applied", False):
+            return True
+        npu = getattr(torch, "npu", None)
+        if npu is None:
+            # Only torch_npu >= 2.5.1 autoloads the namespace; older wheels need an explicit import.
+            try:
+                import torch_npu  # noqa: F401
+            except Exception:
+                return False
+            npu = getattr(torch, "npu", None)
+        if npu is None or not bool(npu.is_available()):
+            return False
+        # Capture the true CUDA probe before the overlay rewrites torch.cuda.is_available.
+        _real_cuda_is_available = torch.cuda.is_available
+        # Module import side effect: applies the global cuda->npu overlay exactly once.
+        from torch_npu.contrib import transfer_to_npu  # noqa: F401
+        torch.cuda.is_available = _real_cuda_is_available
+        torch._unsloth_transfer_to_npu_applied = True
+        return True
+    except Exception:
+        return False
+
+
+_TRANSFER_TO_NPU_APPLIED = _maybe_apply_transfer_to_npu()
+del _maybe_apply_transfer_to_npu, _TRANSFER_TO_NPU_APPLIED
+
 try:
     from .import_fixes import fix_torch_compiler_disable_unless_decode
     fix_torch_compiler_disable_unless_decode()
