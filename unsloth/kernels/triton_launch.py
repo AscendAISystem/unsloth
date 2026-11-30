@@ -20,8 +20,38 @@ __all__ = [
 
 # CPU-only torch builds have no CUDA stream binding.
 _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+if _raw_stream is None:
+    # Ascend NPU (R-35): bind torch_npu's current raw stream so a kernel launch runs on
+    # torch_npu's current stream; CUDA builds keep their native binding above.
+    _npu = getattr(torch, "npu", None)
+    if _npu is not None:
+        try:
+            import torch_npu  # noqa: F401
+
+            _npu_raw_stream = getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
+            if _npu_raw_stream is not None:
+                _raw_stream = _npu_raw_stream
+        except Exception:
+            pass
+
+
+def _npu_active():
+    """True on an Ascend NPU host (torch_npu usable)."""
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return False
+    try:
+        return bool(npu.is_available())
+    except Exception:
+        return False
+
+
 _ENABLED = (
     _raw_stream is not None
+    # The cached-relaunch fast path calls CompiledKernel.run(stream, ...), which the triton-ascend
+    # fork (NPU backend) does not expose: keep it off on NPU so launch() falls back to the normal
+    # kernel[grid](...) call the ascend backend supports. CUDA/ROCm keep the original condition.
+    and not _npu_active()
     and torch.version.hip is None
     and os.environ.get("UNSLOTH_TRITON_FAST_LAUNCH", "1") != "0"
 )

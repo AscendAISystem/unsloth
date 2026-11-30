@@ -105,7 +105,22 @@ def _current_impl():
         return None
 
 
+def _npu_active():
+    """True on an Ascend NPU host (torch_npu usable)."""
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return False
+    try:
+        return bool(npu.is_available())
+    except Exception:
+        return False
+
+
 def _device_majors():
+    # Ascend NPU (R-37): no CUDA capability (major) semantics, and FA3/FA4 have no NPU kernels;
+    # activation must be skipped entirely (_candidates() then resolves to [] -> SDPA).
+    if _npu_active():
+        return None
     if torch.version.hip is not None or not torch.cuda.is_available():
         return None
     try:
@@ -176,6 +191,10 @@ def active_flash_impl():
 
 def flash_impl_allows(head_dim, window, device) -> bool:
     """False when the active impl lacks this shape. Plain attribute reads so compiled callers do not graph break."""
+    if _npu_active():
+        # Ascend NPU (R-37): FA3/FA4 are never activated there; every shape is allowed by the
+        # (inactive) flash impl, so SDPA routing is not gated by a CUDA capability read.
+        return True
     active = getattr(_TORCH_FLASH_REGISTRY, "_FLASH_ATTENTION_ACTIVE", None)
     if active is None:
         return True
