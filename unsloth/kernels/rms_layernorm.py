@@ -1153,6 +1153,16 @@ class Fast_RMS_Layernorm_NPU(torch.autograd.Function):
 
         weight = (W + 1.0) if gemma else W
         weight = weight.contiguous()
+        # FSDP2 (accelerate's fully_shard on NPU) swaps the sharded param for a gathered
+        # full tensor during forward and frees it on reshard. `weight` may alias that
+        # gathered buffer, so save an independent copy (norm weight is tiny, e.g. hidden
+        # = 4096) for backward — otherwise npu_rms_norm_backward reads freed data.
+        try:
+            _aliases_w = weight._base is W or weight.data_ptr() == W.data_ptr()
+        except Exception:
+            _aliases_w = False
+        if _aliases_w:
+            weight = weight.clone()
         Y, rstd = torch_npu.npu_rms_norm(X2, weight, float(eps))
         ctx.gemma = gemma
         ctx.train_w = bool(train_w)
