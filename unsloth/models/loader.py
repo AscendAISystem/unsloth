@@ -35,7 +35,7 @@ from transformers import AutoConfig
 from transformers import __version__ as transformers_version
 from peft import PeftConfig, PeftModel
 from .grouped_linear_lora import register_grouped_linear_lora_for_adapter
-from .fp8_to_nf4 import track_explicit_4bit_request
+from .fp8_to_nf4 import explicit_4bit_requested, track_explicit_4bit_request
 from .onthefly_quant import onthefly_lowbit_load
 from .fsdp2_load import sharded_load_env as fsdp2_sharded_load_env
 from .float8_training import (
@@ -1477,6 +1477,15 @@ class FastLanguageModel(FastLlamaModel):
                 load_in_8bit = True
                 load_in_4bit = False
 
+        # NPU (Ascend): `load_in_4bit` defaults to True for CUDA 4-bit QLoRA, but before W18
+        # ALLOW_BITSANDBYTES was False on NPU, so the capability check below cleared the flag and an
+        # unset load_in_4bit loaded bf16. W18 allowed the bnb stand-in on NPU, which silently turned
+        # that default into NF4 for bf16 users. Restore the pre-W18 default: on NPU only an explicit
+        # load_in_4bit=True (or a bnb 4-bit quantization_config) requests 4bit. (G5: CUDA/CPU paths
+        # are untouched.)
+        if DEVICE_TYPE == "npu" and not explicit_4bit_requested() and load_in_4bit:
+            load_in_4bit = False
+
         # Fail before any weights load.
         bnb_shim_refuse_int8(load_in_8bit)
         check_tiling_available(unsloth_tiled_mlp)
@@ -2544,6 +2553,15 @@ class FastModel(FastBaseModel):
             if q_load_in_8bit:
                 load_in_8bit = True
                 load_in_4bit = False
+
+        # NPU (Ascend): `load_in_4bit` defaults to True for CUDA 4-bit QLoRA, but before W18
+        # ALLOW_BITSANDBYTES was False on NPU, so the capability check below cleared the flag and an
+        # unset load_in_4bit loaded bf16. W18 allowed the bnb stand-in on NPU, which silently turned
+        # that default into NF4 for bf16 users. Restore the pre-W18 default: on NPU only an explicit
+        # load_in_4bit=True (or a bnb 4-bit quantization_config) requests 4bit. (G5: CUDA/CPU paths
+        # are untouched.)
+        if DEVICE_TYPE == "npu" and not explicit_4bit_requested() and load_in_4bit:
+            load_in_4bit = False
 
         # Fail before any weights load.
         bnb_shim_refuse_int8(load_in_8bit)
