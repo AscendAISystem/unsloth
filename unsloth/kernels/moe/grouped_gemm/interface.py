@@ -48,6 +48,176 @@ ch.setFormatter(formatter)
 logger.addHandler(ch)
 
 
+# --- Ascend NPU grouped GEMM (R-12) ---------------------------------------------------------------
+# The Triton kernels below issue NVIDIA PTX; Ascend NPU resolves to torch_npu.npu_grouped_matmul
+# (R-12: L2 npu_grouped_matmul / L4 group_gemm), with a pure-torch per-expert matmul combination
+# (stack/bmm, autograd-native) when torch_npu ships no such op. CUDA / XPU keep the Triton kernels
+# unchanged (G5). torch_npu is imported lazily so CUDA-only hosts never touch it.
+
+_torch_npu = None
+_torch_npu_checked = False
+
+
+def _npu_available():
+    """Ascend NPU present and usable; ``torch.npu`` is absent on CUDA/CPU hosts."""
+    try:
+        npu = getattr(torch, "npu", None)
+        return npu is not None and bool(npu.is_available())
+    except Exception:
+        return False
+
+
+def _npu_grouped_matmul_api():
+    """torch_npu.npu_grouped_matmul if importable on this build, else None (torch-combination fallback)."""
+    global _torch_npu, _torch_npu_checked
+    if not _npu_available():
+        return None
+    if not _torch_npu_checked:
+        _torch_npu_checked = True
+        try:
+            import torch_npu as _mod
+            _torch_npu = _mod
+        except Exception:
+            _torch_npu = None
+    if _torch_npu is None:
+        return None
+    return getattr(_torch_npu, "npu_grouped_matmul", None)
+
+
+class _GroupedGEMMSolution:
+    """Handle returned by ``grouped_gemm_solution`` (``.name`` = selected implementation)."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"<grouped_gemm_solution {self.name}>"
+
+
+def grouped_gemm_solution(device = None):
+    """Device solution selector for the MoE grouped GEMM family (R-12).
+
+    Ascend NPU resolves to ``npu_grouped_matmul`` (torch_npu) when the build ships it, else to
+    ``npu_torch_grouped`` (the pure-torch per-expert matmul combination). CUDA / XPU keep the
+    Triton kernels (G5).
+    """
+    dev_type = DEVICE_TYPE if device is None else torch.device(device).type
+    if dev_type == "npu":
+        if _npu_grouped_matmul_api() is not None:
+            return _GroupedGEMMSolution("npu_grouped_matmul")
+        return _GroupedGEMMSolution("npu_torch_grouped")
+    return _GroupedGEMMSolution("triton")
+
+
+def _npu_split_groups(X, m_sizes):
+    """Split X (M, K) into one (m_i, K) chunk per expert, by m_sizes (E,)."""
+    return list(torch.split(X, m_sizes.view(-1).tolist(), dim = 0))
+
+
+def _npu_grouped_matmul(x_groups, w_groups, x_dtype):
+    """Per-expert matmul list: torch_npu.npu_grouped_matmul when available, else torch.matmul.
+
+    x_groups[i] is (m_i, K); w_groups[i] is (K, N); returns a list of (m_i, N) tensors. Called
+    inside ``GroupedGemm`` (an autograd.Function), so the returned values carry no graph; the
+    backward is computed by the dX / dW NPU branches below.
+    """
+    op = _npu_grouped_matmul_api()
+    if op is not None:
+        return list(op(list(x_groups), list(w_groups), group_type = -1))
+    return [x @ w for x, w in zip(x_groups, w_groups)]
+
+
+def _grouped_gemm_forward_npu(
+    X,
+    W,
+    m_sizes,
+    gather_indices,
+    topk_weights,
+    topk,
+    permute_x,
+    permute_y,
+    fuse_mul_post,
+):
+    """NPU grouped GEMM forward (R-12) via torch_npu.npu_grouped_matmul.
+
+    X is (num_tokens, K) when permute_x, else (total_tokens, K) already sorted into
+    expert-grouped order; W is (E, N, K); returns y (total_tokens, N). permute_x gathers on
+    load, permute_y scatters on store, fuse_mul_post (inference-only) multiplies topk weights.
+    """
+    assert not (permute_x and permute_y), "Cannot permute both X and Y"
+    if permute_x or permute_y:
+        assert gather_indices is not None, "gather_indices must be provided when permuting"
+    if fuse_mul_post:
+        assert permute_y, "fuse_mul_post requires permute_y"
+        assert topk_weights is not None, "topk_weights is required when fuse_mul_post is True"
+
+    if W.ndim != 3:
+        W = W.view(m_sizes.shape[0], -1, W.shape[-1])
+    X = X.view(-1, X.shape[-1])
+    if permute_x:
+        X = X[gather_indices // topk]  # token order -> expert order (mirror of reference permute)
+    total_tokens = X.shape[0]
+    E = W.shape[0]
+
+    X_groups = _npu_split_groups(X, m_sizes)
+    W_groups = [W[i].transpose(-1, -2).contiguous() for i in range(E)]  # (N, K) -> (K, N)
+    y = torch.cat(_npu_grouped_matmul(X_groups, W_groups, X.dtype), dim = 0)  # (total_tokens, N)
+    if permute_y:
+        y_out = torch.empty_like(y)
+        y_out.index_copy_(0, gather_indices, y)  # expert order -> token order
+        y = y_out
+    if fuse_mul_post:
+        # topk_weights are in natural (token) order, matching the unpermuted output (R-12).
+        y = y * topk_weights.view(-1, 1)
+    return y
+
+
+def _grouped_gemm_dX_npu(dY, W, m_sizes, gather_indices, topk, permute_x, permute_y):
+    """NPU grouped GEMM dX (R-12): dX_i = dY_i @ W_i per expert.
+
+    Returns (total_tokens, K) in expert-slot order, or token-major slot order when permute_x
+    (the autograd.Function folds the topk axis afterwards), matching the Triton dX contract.
+    """
+    if W.ndim != 3:
+        W = W.view(m_sizes.shape[0], -1, W.shape[-1])
+    dY = dY.view(-1, dY.shape[-1])
+    if permute_y:
+        dY = dY[gather_indices]  # token order -> expert order (mirror of permute_y store)
+    E = W.shape[0]
+    dY_groups = _npu_split_groups(dY, m_sizes)
+    W_groups = [W[i] for i in range(E)]  # (N, K); dX_i = dY_i @ W_i
+    dX_slot = torch.cat(_npu_grouped_matmul(dY_groups, W_groups, dY.dtype), dim = 0)
+    if permute_x:
+        dX_full = dY.new_zeros((dY.shape[0], W.shape[-1]))
+        dX_full.index_add_(0, gather_indices, dX_slot)  # expert order -> token-major slot order
+        return dX_full
+    return dX_slot
+
+
+def _grouped_gemm_dW_npu(X, dY, m_sizes, gather_indices, topk, permute_x, permute_y, dW_dtype):
+    """NPU grouped GEMM dW (R-12): dW_i = dY_i^T @ X_i per expert, (E, N, K) in fp32 then rounded."""
+    E = m_sizes.shape[0]
+    X = X.view(-1, X.shape[-1])
+    dY = dY.view(-1, dY.shape[-1])
+    N, K = dY.shape[-1], X.shape[-1]
+    if permute_x:
+        X = X[gather_indices // topk]  # token order -> expert order
+    if permute_y:
+        dY = dY[gather_indices]  # token order -> expert order
+    out_dtype = dW_dtype if dW_dtype is not None else X.dtype
+    X_groups = _npu_split_groups(X, m_sizes)
+    dY_groups = _npu_split_groups(dY, m_sizes)
+    parts = [
+        (dY_i.float().transpose(0, 1) @ X_i.float()).to(out_dtype)
+        for dY_i, X_i in zip(dY_groups, X_groups)
+    ]
+    if parts:
+        return torch.stack(parts, dim = 0)
+    return X.new_zeros((E, N, K), dtype = out_dtype)
+
+
 # Process-wide, so every visible card must be sm90+ (experts may sit on any); an unreadable card means False.
 def _check_tma_support():
     if DEVICE_TYPE in ("xpu", "hip"):
@@ -274,6 +444,20 @@ def _grouped_gemm_forward_impl(
     use_fast_accum is currently unused.
     """
 
+    if X.device.type == "npu":
+        # Ascend NPU: torch_npu.npu_grouped_matmul (or pure-torch per-expert matmul), R-12.
+        return _grouped_gemm_forward_npu(
+            X,
+            W,
+            m_sizes,
+            gather_indices,
+            topk_weights,
+            topk,
+            permute_x,
+            permute_y,
+            fuse_mul_post,
+        )
+
     assert X.device.type == "cuda", "X and W must be on CUDA"
     assert m_sizes.device.type == "cuda", "m_sizes must be on CUDA"
 
@@ -448,6 +632,18 @@ def _grouped_gemm_dX_impl(
     fuse_mul_pre and fuse_mul_post must stay False here, being inference-only.
     use_tma_load_dy is incompatible with permute_y and use_tma_store with permute_x (no TMA gather / scatter before Blackwell+); use_tma_load_w should always be on where TMA is supported.
     """
+    if dY.device.type == "npu":
+        # Ascend NPU: per-expert dY @ W via torch_npu.npu_grouped_matmul (R-12).
+        return _grouped_gemm_dX_npu(
+            dY,
+            W,
+            m_sizes,
+            gather_indices,
+            topk,
+            permute_x,
+            permute_y,
+        )
+
     assert not fuse_mul_pre, "fuse_mul_pre should only be used for inference, not for training"
     assert not fuse_mul_post, "fuse_mul_post should only be used for inference, not for training"
     assert dY.is_contiguous()
@@ -980,6 +1176,18 @@ def _grouped_gemm_dW_impl(
     dW_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """dW into a fresh zeroed (E, N, K) buffer of dW_dtype (default X.dtype)."""
+    if X.device.type == "npu":
+        # Ascend NPU: per-expert dY^T @ X via torch ops (R-12).
+        return _grouped_gemm_dW_npu(
+            X,
+            dY,
+            m_sizes,
+            gather_indices,
+            topk,
+            permute_x,
+            permute_y,
+            dW_dtype,
+        )
     kwargs = dict(locals())
     return _launch_grouped_gemm_dW(dW_out = None, accumulate = False, **kwargs)
 
@@ -1003,6 +1211,20 @@ def _grouped_gemm_dW_accumulate_impl(
     num_stages: int = 2,
 ) -> None:
     """dW += X^T dY per expert, in place, added in fp32 and rounded once to dW.dtype."""
+    if X.device.type == "npu":
+        # Ascend NPU: compute dW via torch ops and accumulate in place (R-12).
+        dW_new = _grouped_gemm_dW_npu(
+            X,
+            dY,
+            m_sizes,
+            gather_indices,
+            topk,
+            permute_x,
+            permute_y,
+            dW.dtype,
+        )
+        dW.add_(dW_new)
+        return None
     kwargs = dict(locals())
     dW_out = kwargs.pop("dW")
     _launch_grouped_gemm_dW(dW_out = dW_out, accumulate = True, **kwargs)

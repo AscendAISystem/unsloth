@@ -431,6 +431,13 @@ def _grouped_mm_candidates(weight):
     if choice in ("0", "false", "off"):
         return []
     candidates = []
+    if weight.device.type == "npu":
+        # Ascend NPU (R-12): torch._grouped_mm is torch-native and reproduces the per-expert matmul
+        # on NPU; the Triton grouped GEMM issues NVIDIA PTX, so it is skipped. _grouped_mm_for's
+        # probe still checks correctness and falls back to the per-expert loop on any mismatch.
+        if hasattr(torch, "_grouped_mm") and choice in ("auto", "torch"):
+            candidates.append(_torch_grouped_mm)
+        return candidates
     if hasattr(torch, "_grouped_mm") and choice in ("auto", "torch"):
         native = torch.version.hip is not None or torch.cuda.get_device_capability(weight.device)[
             0
@@ -459,7 +466,7 @@ def _grouped_mm_for(weights):
     call each), or None, logged once, so a refusal keeps the original loop instead of failing generation.
     _NO_VERDICT when a probe ran out of memory (the next candidate is not tried: it would be cached instead)."""
     first = weights[0]
-    if not first.is_cuda:
+    if first.device.type not in ("cuda", "npu"):
         return None
     if first.dtype not in (torch.bfloat16, torch.float16):
         _log_fallback(f"expert weights are {first.dtype}, not bfloat16 / float16")
