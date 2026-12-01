@@ -240,6 +240,19 @@ def _dense_parameter(p):
     return _shard_offset(p) is not None
 
 
+def _optim_dense_parameter(p):
+    """AdamWBF16 dense-BF16 gate. NPU (W21): element-wise _npu_update/_cpu_update act on the local
+    shard directly, so any DTensor with a contiguous strided local shard is valid — including the
+    row-parallel LoRA lora_A that tensor parallel shards on dim 1 (Shard(dim=1), e.g. o_proj /
+    down_proj), which is not a global contiguous run. CUDA / CPU keep _dense_parameter (G5)."""
+    if p.device.type != "npu":
+        return _dense_parameter(p)
+    if not _is_dtensor(p):
+        return _plain_parameter(p)
+    local = p._local_tensor
+    return _plain_parameter(local) and local.layout == torch.strided and local.is_contiguous()
+
+
 _SHARD_OFFSETS = None
 
 
@@ -432,7 +445,7 @@ class AdamWBF16(torch.optim.Optimizer):
                 continue
             if (
                 not isinstance(p, Tensor)
-                or not _dense_parameter(p)
+                or not _optim_dense_parameter(p)
                 or p.dtype != torch.bfloat16
                 or not _local(p).is_contiguous()
                 or p.device.type not in ("cpu", "cuda", "npu")
@@ -465,7 +478,7 @@ class AdamWBF16(torch.optim.Optimizer):
         ]
         for p in params:
             if (
-                not _dense_parameter(p)
+                not _optim_dense_parameter(p)
                 or p.dtype != torch.bfloat16
                 or not _local(p).is_contiguous()
             ):
@@ -512,14 +525,14 @@ class AdamWBF16(torch.optim.Optimizer):
                 if not p.requires_grad and g is None:
                     continue
                 if (
-                    not _dense_parameter(p)
+                    not _optim_dense_parameter(p)
                     or p.dtype != torch.bfloat16
                     or not _local(p).is_contiguous()
                 ):
                     raise ValueError("AdamWBF16 requires contiguous plain BF16 parameters")
                 if g is not None and (
                     _is_dtensor(g) != _is_dtensor(p)
-                    or not _dense_parameter(g)
+                    or not _optim_dense_parameter(g)
                     or g.dtype != torch.bfloat16
                     or not _local(g).is_contiguous()
                     or _local(g).shape != _local(p).shape
