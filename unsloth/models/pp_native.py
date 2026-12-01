@@ -3253,9 +3253,22 @@ class PipelineParallel:
             part = _square_sum(local.detach(), torch.float64).to(device)
             sq = sq + (part / copies if copies != 1 else part)
         if self.composed:
-            dist.all_reduce(sq)  # the meshes cover the world (checked by step)
+            if sq.device.type == "npu":
+                # HCCL has no double all-reduce (at::kDouble unsupported): the grad-norm square
+                # sum is computed in float64 for precision but communicated as float32 on NPU,
+                # matching the float32 comm of tp_clip_grad_norm_ (V14 TP passed on this path).
+                sq32 = sq.float()
+                dist.all_reduce(sq32)  # the meshes cover the world (checked by step)
+                sq = sq32.to(torch.float64)
+            else:
+                dist.all_reduce(sq)  # the meshes cover the world (checked by step)
         elif self.num_stages > 1:
-            dist.all_reduce(sq, group = self.group)
+            if sq.device.type == "npu":
+                sq32 = sq.float()
+                dist.all_reduce(sq32, group = self.group)
+                sq = sq32.to(torch.float64)
+            else:
+                dist.all_reduce(sq, group = self.group)
         total = sq.sqrt()
         _scale_tensors_(grads, total, float(max_norm), eps)
         return total.float()
