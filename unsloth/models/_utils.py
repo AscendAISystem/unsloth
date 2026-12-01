@@ -3535,6 +3535,30 @@ def _run_temporary_patches(phase):
         else:
             completed.append(temporary_patch)
 
+    # Ascend NPU (W18 放行 4bit / R-44): unsloth_zoo's patch_bitsandbytes_linear4bit_forward rewrites
+    # the `bitsandbytes` alias's Linear4bit.forward in place on every phase (init / pre_compile /
+    # post_compile) with a wrapper written for the REAL bitsandbytes calling convention: it passes
+    # `self.weight.data.t()` into `matmul_4bit`. The bnb_shim's matmul_4bit expects the untransposed
+    # shim weight, so on NPU that transposed packed buffer dequantizes to garbage. Re-assert the
+    # shim's own forward (which passes `self.weight`) after every phase. The finder exposes the shim
+    # under the `bitsandbytes` name as a SEPARATE module object from unsloth.bnb_shim, so restore the
+    # alias's class (the one the model actually instantiates). CUDA / ROCm keep the wrapper (G5).
+    if DEVICE_TYPE == "npu":
+        try:
+            import sys as _sys
+            from unsloth.bnb_shim.bitsandbytes.nn import modules as _shim_nn
+
+            _bnb_alias = _sys.modules.get("bitsandbytes")
+            if _bnb_alias is not None:
+                _orig_fwd = _shim_nn._UNSLOTH_SHIM_LINEAR4BIT_FORWARD
+                _bnb_alias.nn.modules.Linear4bit.forward = _orig_fwd
+                try:
+                    _bnb_alias.nn.Linear4bit.forward = _orig_fwd
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
 
 _run_temporary_patches("init")
 

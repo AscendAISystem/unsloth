@@ -300,6 +300,15 @@ class Linear4bit(nn.Linear):
         return matmul_4bit(x, self.weight, bias = bias, quant_state = quant_state).to(inp_dtype)
 
 
+# The unsloth_zoo temporary patch overwrites Linear4bit.forward in place on every backend, with a
+# wrapper whose fallback uses the REAL bitsandbytes transposed-weight convention (it passes
+# self.weight.data.t() into matmul_4bit). Our matmul_4bit expects the untransposed shim weight, so
+# the wrapper would dequantize a transposed packed buffer -> garbage on NPU. Keep a reference to
+# the shim's own forward so the NPU guard in unsloth/models/_utils.py can restore it after the zoo
+# patch runs (CUDA / ROCm keep the wrapper, G5).
+_UNSLOTH_SHIM_LINEAR4BIT_FORWARD = Linear4bit.forward
+
+
 class LinearFP4(Linear4bit):
     def __init__(
         self,

@@ -86,10 +86,20 @@ def _fast_add_rms_layernorm_npu(X, residual, weight, eps, add):
     """
     import torch_npu
 
-    if add:
-        y, _, rnew = torch_npu.npu_add_rms_norm(X, residual, weight, float(eps))
+    # torch_npu.npu_add_rms_norm requires X / residual / weight to share one dtype, while the
+    # decode scratch residual is float32 (llama.py scratch buffers); cast the residual to X's
+    # compute dtype so the fused op does not raise AclNN_Parameter_Error(EZ1001) on bf16 X.
+    # Keep the ORIGINAL buffer for the copy-back: `residual.copy_(rnew)` below must write into the
+    # caller's float32 scratch (a rebound `residual = residual.to(...)` would silently drop the
+    # residual-stream update and corrupt every later layer).
+    if residual.dtype != X.dtype:
+        res = residual.to(X.dtype)
     else:
-        zeros = torch.zeros_like(residual)
+        res = residual
+    if add:
+        y, _, rnew = torch_npu.npu_add_rms_norm(X, res, weight, float(eps))
+    else:
+        zeros = torch.zeros_like(res, dtype = X.dtype)
         y, _, rnew = torch_npu.npu_add_rms_norm(X, zeros, weight, float(eps))
     X.copy_(y)
     residual.copy_(rnew)
