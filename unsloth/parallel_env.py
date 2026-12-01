@@ -772,18 +772,24 @@ class ParallelLayout:
 
         self.check_backend()
         cuda = torch.cuda.is_available()
-        if cuda:
+        # Ascend NPU (W06): torch_npu serves NCCL as HCCL and reports no CUDA, so the mesh must use the
+        # "npu" device type; a "cpu" mesh hands gloo groups that reject npu tensors ("No backend type
+        # associated with device type npu"). CUDA / ROCm / CPU keep the branches below (G5).
+        npu = getattr(torch, "npu", None) is not None and bool(torch.npu.is_available())
+        if npu:
+            torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        elif cuda:
             torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
         if not dist.is_initialized():
             # What the Trainer's accelerate state would create; it reuses an existing group.
             from .nccl_env import init_default_process_group
-            init_default_process_group("nccl" if cuda else "gloo")
+            init_default_process_group("nccl" if (cuda or npu) else "gloo")
         if dist.get_world_size() != self.world:
             raise RuntimeError(
                 f"Unsloth: {self.env_vars} read WORLD_SIZE={self.world}, but the process group has "
                 f"{dist.get_world_size()} ranks."
             )
-        device = "cuda" if cuda else "cpu"
+        device = "npu" if npu else ("cuda" if cuda else "cpu")
         dims = self.dims or [("tp", self.tp)]
         mesh = init_device_mesh(
             device, tuple(size for _, size in dims), mesh_dim_names = tuple(name for name, _ in dims)
