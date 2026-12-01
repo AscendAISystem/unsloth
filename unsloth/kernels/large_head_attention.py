@@ -22,6 +22,8 @@ except ImportError:  # Triton < 3.4
 
 __all__ = [
     "large_head_attention",
+    "npu_large_head_attention",
+    "large_head_solution",
     "patch_large_head_attention",
     "intervals_from_mask",
     "LARGE_HEAD_ENGAGED",
@@ -36,6 +38,15 @@ _SUPPORTED_HEAD_DIMS = (512,)
 _INT32_MAX = 2**31 - 1
 # By gcnArchName: HIP reports the gfx major as the capability (gfx906 -> 9), which the sm80 rule admits.
 _ROCM_ARCHS = ("gfx906",)
+
+
+def _is_npu_available():
+    if not hasattr(torch, "npu"):
+        return False
+    try:
+        return bool(torch.npu.is_available())
+    except Exception:
+        return False
 
 
 def _rocm_arch_allowed(device):
@@ -1265,6 +1276,43 @@ def intervals_from_mask(
     return result
 
 
+def npu_large_head_attention(
+    q,
+    k,
+    v,
+    lo = None,
+    hi = None,
+    scale = None,
+    dropout = 0.0,
+    is_causal = None,
+):
+    """NPU SDPA 兜底 for head_dim 512 large-head attention (Gemma-4 global layers, W26 / R-08).
+
+    The Triton kernels (pointer / TMA) are NVIDIA-CUDA only; on Ascend NPU, head_dim > 256
+    attention is served by F.scaled_dot_product_attention itself (its math / efficient backends
+    accept any head_dim). q [B, Hq, S, D], k / v [B, Hkv, S, D] with GQA broadcast supported;
+    optional lo / hi int32 [B, S] intervals (query i attends keys lo[i]..hi[i], matching the
+    Triton kernel's mask semantics). Returns [B, Hq, S, D] (torch SDPA layout)."""
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    if lo is not None or hi is not None:
+        B, H, S, D = q.shape
+        Sk = k.shape[2]
+        idx = torch.arange(Sk, device = q.device, dtype = torch.long).view(1, 1, 1, -1)
+        keep = torch.ones((B, 1, S, Sk), dtype = torch.bool, device = q.device)
+        if lo is not None:
+            keep = keep & (idx >= lo.to(q.device).long().unsqueeze(1).unsqueeze(-1))
+        if hi is not None:
+            keep = keep & (idx <= hi.to(q.device).long().unsqueeze(1).unsqueeze(-1))
+        return torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, attn_mask = keep, dropout_p = dropout, scale = scale
+        )
+    causal = bool(is_causal) if is_causal is not None else False
+    return torch.nn.functional.scaled_dot_product_attention(
+        q, k, v, is_causal = causal, dropout_p = dropout, scale = scale
+    )
+
+
 def large_head_attention(
     q,
     k,
@@ -1277,11 +1325,53 @@ def large_head_attention(
     lo[i]..hi[i] (int32 [B, S]). Returns [B, S, Hq, D] contiguous."""
     if scale is None:
         scale = q.shape[-1] ** -0.5
+    if getattr(q, "device", None) is not None and q.device.type == "npu":
+        # W26 (R-08) SDPA 兜底: the Triton/TMA kernels are NVIDIA-CUDA only; on NPU head_dim 512
+        # is served by F.scaled_dot_product_attention. GPU (CUDA/TMA) branch below untouched (G5).
+        return (
+            npu_large_head_attention(q, k, v, lo = lo, hi = hi, scale = scale)
+            .transpose(1, 2)
+            .contiguous()
+        )
     q, k, v = [x if x.stride(-1) == 1 else x.contiguous() for x in (q, k, v)]
     out = _attention(
         q, k, v, lo.to(torch.int32).contiguous(), hi.to(torch.int32).contiguous(), float(scale)
     )
     return out.transpose(1, 2)
+
+
+class _LargeHeadSolution:
+    """Selected large-head attention implementation for a (device, head_dim) pair."""
+
+    __slots__ = ("name", "impl", "description")
+
+    def __init__(self, name, impl, description):
+        self.name = name
+        self.impl = impl
+        self.description = description
+
+    def __repr__(self):
+        return f"LargeHeadSolution(name={self.name!r})"
+
+
+def large_head_solution(device = "npu", head_dim = 512):
+    """Select the large-head attention implementation for `device` + `head_dim`.
+
+    NPU + supported head_dim (512) -> npu_large_head_attention (SDPA 兜底, no Triton);
+    every other device -> the Triton kernel path (pointer kernels / TMA on CUDA sm80+,
+    ROCm gfx906 opt-in). GPU (CUDA/TMA) branches are untouched (G5)."""
+    device_type = device.type if hasattr(device, "type") else str(device)
+    if device_type == "npu" and head_dim in _SUPPORTED_HEAD_DIMS:
+        return _LargeHeadSolution(
+            "npu_large_head_attention",
+            npu_large_head_attention,
+            "NPU SDPA 兜底: F.scaled_dot_product_attention (head_dim=512, no Triton/TMA)",
+        )
+    return _LargeHeadSolution(
+        "triton_large_head_attention",
+        large_head_attention,
+        "Triton kernel: pointer kernels / TMA (CUDA sm80+, ROCm gfx906 opt-in)",
+    )
 
 
 # Read once, like a cache, but dynamo reads (and guards on) this list instead of tracing through an
@@ -1328,7 +1418,11 @@ def _shapes_qualify(query, key, value):
     HKV = key.shape[1]
     if value.shape[1] != HKV or HKV == 0 or H % HKV != 0 or S < 2:
         return False
-    if not (query.is_cuda and key.device == query.device and value.device == query.device):
+    if not (
+        (query.is_cuda or query.device.type == "npu")
+        and key.device == query.device
+        and value.device == query.device
+    ):
         return False
     if query.dtype not in (torch.float16, torch.bfloat16):
         return False
@@ -1347,6 +1441,10 @@ def _measured_faster_on(device):
     # larger tiles and has no bf16, so it keeps SDPA without compiling or autotuning anything.
     if _is_rocm_torch(torch):
         return _rocm_opted_in() and _rocm_arch_allowed(device)
+    if getattr(device, "type", None) == "npu":
+        # W26 (R-08): the Triton/TMA kernels are NVIDIA-CUDA only; NPU always uses the SDPA 兜底,
+        # so the self check reports "not faster" and the router passes every call to SDPA.
+        return False
     try:
         return torch.cuda.get_device_capability(device)[0] >= 8
     except Exception:
@@ -1476,6 +1574,22 @@ def _make_router(original):
         is_causal = None,
         **kwargs,
     ):
+        if torch.is_tensor(query) and query.device.type == "npu":
+            # W26 (R-08) SDPA 兜底: on NPU the Triton/TMA kernels are NVIDIA-CUDA only, so every
+            # head_dim 512 large-head call goes straight to the original SDPA
+            # (F.scaled_dot_product_attention), which serves head_dim > 256 via its math /
+            # efficient backends. GPU (CUDA/TMA) branches below are untouched (G5).
+            return original(
+                module,
+                query,
+                key,
+                value,
+                attention_mask,
+                dropout = dropout,
+                scaling = scaling,
+                is_causal = is_causal,
+                **kwargs,
+            )
         if (
             _enabled()
             and torch.is_tensor(query)
@@ -1578,10 +1692,16 @@ def _make_router(original):
 _PATCHED = [False]
 
 
+def _any_accelerator_available():
+    if torch.cuda.is_available():
+        return True
+    return _is_npu_available()
+
+
 def patch_large_head_attention(model = None):
     """Routes transformers' sdpa attention through the large head kernel when a call qualifies, else
     the previous sdpa; with a model, installs only if a module has head_dim > 256."""
-    if not _enabled() or not torch.cuda.is_available():
+    if not _enabled() or not _any_accelerator_available():
         return False
     if _is_rocm_torch(torch) and not (_rocm_opted_in() and _rocm_allowlisted_device()):
         return False
