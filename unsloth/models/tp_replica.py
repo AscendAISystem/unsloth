@@ -526,6 +526,12 @@ def sync_generation_rng(model):
         state = torch.cuda.get_rng_state(device).to(comm)
         dist.broadcast(state, src = src, group = group)
         torch.cuda.set_rng_state(state.cpu(), device)
+    elif device.type == "npu":
+        # Ascend NPU (V7): sampling's multinomial draws from the accelerator RNG; a missing NPU branch left
+        # torch.npu RNG state unsynced across tp ranks -> each rank sampled different tokens. Sync it like CUDA.
+        state = torch.npu.get_rng_state(device).to(comm)
+        dist.broadcast(state, src = src, group = group)
+        torch.npu.set_rng_state(state.cpu(), device)
 
 
 def tp_generate(level, prior, args, kwargs):
