@@ -158,7 +158,11 @@ def _vllm_engine_device():
         return get_target_device()
     except Exception:
         # Ascend NPU resolves to npu:0 via vllm-ascend (R-45); CUDA keeps the cuda:0 fallback (G5).
-        if torch.npu.is_available():
+        # Probe torch.npu defensively: a pure-CUDA host (no torch_npu) has no torch.npu namespace,
+        # and a bare torch.npu.is_available() would raise here and get swallowed upstream, silently
+        # skipping the <SM80 CUDA guard this fallback exists to preserve.
+        npu = getattr(torch, "npu", None)
+        if npu is not None and bool(npu.is_available()):
             return torch.device("npu", 0)
         return torch.device("cuda", 0)
 

@@ -96,11 +96,14 @@ def _fast_add_rms_layernorm_npu(X, residual, weight, eps, add):
         res = residual.to(X.dtype)
     else:
         res = residual
+    # weight must share X's compute dtype too: an fp32 RMSNorm weight with bf16 X / residual
+    # raises AclNN EZ1001 as well, so align it (a no-op cast when it already matches).
+    w = weight.to(X.dtype) if weight.dtype != X.dtype else weight
     if add:
-        y, _, rnew = torch_npu.npu_add_rms_norm(X, res, weight, float(eps))
+        y, _, rnew = torch_npu.npu_add_rms_norm(X, res, w, float(eps))
     else:
         zeros = torch.zeros_like(res, dtype = X.dtype)
-        y, _, rnew = torch_npu.npu_add_rms_norm(X, zeros, weight, float(eps))
+        y, _, rnew = torch_npu.npu_add_rms_norm(X, zeros, w, float(eps))
     X.copy_(y)
     residual.copy_(rnew)
     return X

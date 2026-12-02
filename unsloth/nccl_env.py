@@ -27,8 +27,12 @@ _NCCL_TO_HCCL_ENV = (
 
 
 def _npu_available():
+    """NPU present and usable, with NO real CUDA device. On a dual CUDA+NPU host the process is
+    running on CUDA, so the HCCL mirror must not fire and the NCCL defaults must still apply."""
     try:
         import torch
+        if torch.cuda.is_available():
+            return False
         npu = getattr(torch, "npu", None)
         return npu is not None and bool(npu.is_available())
     except Exception:
@@ -80,8 +84,9 @@ def _bind_device_id(torch):
     if os.environ.get("UNSLOTH_PG_DEVICE_ID", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
     try:
-        npu = getattr(torch, "npu", None)
-        if npu is not None and bool(npu.is_available()):
+        # _npu_available() already excludes a dual CUDA+NPU host, where a CUDA process must keep the
+        # CUDA version gate below instead of being treated as HCCL.
+        if _npu_available():
             # Ascend NPU (C03): bind the default HCCL group to this rank's NPU. torch_npu's
             # init_process_group accepts device_id on every supported torch, so the version gate
             # below (a CUDA quirk) does not apply.

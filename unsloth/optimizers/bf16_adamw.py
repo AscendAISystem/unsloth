@@ -576,6 +576,9 @@ class AdamWBF16(torch.optim.Optimizer):
                         )
                     continue
                 if device.type == "npu":
+                    # int(step) on an NPU tensor is a device->host sync; every param in this group
+                    # shares one lockstep counter, so hoist a single sync out of the per-param loop.
+                    step_t = int(self.state[params[0]]["step"])
                     for p in params:
                         state = self.state[p]
                         _npu_update(
@@ -583,7 +586,7 @@ class AdamWBF16(torch.optim.Optimizer):
                             _local(p.grad),
                             _local(state["exp_avg"]),
                             _local(state["exp_avg_sq"]),
-                            state["step"],
+                            step_t,
                             lr,
                             state["sr_seed"],
                             _shard_offset(p),

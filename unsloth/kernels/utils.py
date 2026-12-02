@@ -1699,7 +1699,10 @@ def fast_gemv(
         return _int4_matmul(X, W, quant_state, out = out)
     if getattr(W, "device", None) is not None and W.device.type == "npu":
         Wd = _npu_fast_dequantize(W, quant_state, dtype = X.dtype)
-        return torch_matmul(X, Wd.t(), out = out)
+        # _npu_fast_dequantize already returns the transposed copy for a single-row weight
+        # (W.shape[0] == 1), so transpose again only for the general [N, K] shape — re-transposing
+        # a [K, 1] dequant would flip the inner dims and raise (or silently mis-scale square cases).
+        return torch_matmul(X, Wd.t() if W.shape[0] != 1 else Wd, out = out)
     return _fast_gemv_bnb(X, W, quant_state, out = out)
 
 

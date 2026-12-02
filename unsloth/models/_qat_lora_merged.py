@@ -174,9 +174,13 @@ def qat_lora_solution(device = None):
     _residual_eager / int4_residual's torch branch). The Triton fused residual kernel has no Ascend
     equivalent (performance-degraded); the CUDA/ROCm fused path is preserved (G5).
     """
-    dev_type = torch.device(device).type if device is not None else (
-        torch.device("npu").type if torch.npu.is_available() else "cuda"
-    )
+    if device is not None:
+        dev_type = torch.device(device).type
+    else:
+        # Defensive probe: torch.npu has no namespace on a pure-CUDA host, so a bare
+        # torch.npu.is_available() would raise (AttributeError) instead of falling back to cuda.
+        npu = getattr(torch, "npu", None)
+        dev_type = torch.device("npu").type if npu is not None and bool(npu.is_available()) else "cuda"
     if dev_type == "npu":
         return _QatLoraSolution("npu_qat_lora_combo")
     return _QatLoraSolution("cuda_qat_lora_fused")

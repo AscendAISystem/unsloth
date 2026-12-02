@@ -104,10 +104,12 @@ def enabled():
         return True
     if flag == "0":
         return False
-    # UNSLOTH_BLOCK_CUDAGRAPHS=off turns block CUDA graphs off; on Ascend NPU (C06) it also keeps
-    # decode graphs eager, the fallback the switch documents. An explicit UNSLOTH_DECODE_CUDA_GRAPHS=1
+    # UNSLOTH_BLOCK_CUDAGRAPHS off turns block CUDA graphs off; on Ascend NPU (C06) it also keeps
+    # decode graphs eager, the fallback the switch documents. Match the documented "0" as well as
+    # the literal "off" so both spellings agree (otherwise "0" only disabled block graphs on CUDA,
+    # while "off" silently disabled decode graphs too). An explicit UNSLOTH_DECODE_CUDA_GRAPHS=1
     # above still wins.
-    if os.environ.get("UNSLOTH_BLOCK_CUDAGRAPHS", "").strip().lower() == "off":
+    if os.environ.get("UNSLOTH_BLOCK_CUDAGRAPHS", "").strip().lower() in ("0", "off"):
         return False
     return _DEFAULT_OK and getattr(_TLS, "rl_depth", 0) > 0
 

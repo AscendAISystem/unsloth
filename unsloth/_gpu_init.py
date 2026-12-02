@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import warnings, importlib, sys
+import warnings, importlib, importlib.util, sys
 from packaging.version import Version
 import os, re, subprocess, inspect, functools
 import numpy as np
@@ -312,18 +312,25 @@ if (
 # equivalents. Importing the module performs the patching; Python's module cache
 # makes re-imports (from __init__ and here) idempotent. Guarded so CUDA / ROCm /
 # XPU / CPU hosts keep their native torch.cuda untouched (G5: no CUDA branch is
-# removed — the overlay only applies when torch.npu is genuinely usable, opt out
-# with UNSLOTH_TRANSFER_TO_NPU=0). After the overlay we restore the real
+# removed — the overlay only applies when torch.npu is genuinely usable AND there
+# is no real CUDA device, opt out with UNSLOTH_TRANSFER_TO_NPU=0). On a dual
+# CUDA+NPU host the overlay is NOT applied: it would remap torch.cuda.* onto the
+# NPU while device detection still reports "cuda" (torch.cuda.is_available stays
+# true), silently breaking the CUDA path. After the overlay we restore the real
 # torch.cuda.is_available probe: transfer_to_npu answers True there (delegating to
 # torch.npu), which would mislead unsloth's device detection into "cuda" on an
-# NPU-only host; the true answer (False here, the real value on a dual host) keeps
-# get_device_type() on "npu" and stops CUDA-only branches running on NPU.
+# NPU-only host; the true answer (False there) keeps get_device_type() on "npu"
+# and stops CUDA-only branches running on NPU.
 def _maybe_apply_transfer_to_npu():
     if os.environ.get("UNSLOTH_TRANSFER_TO_NPU", "1") == "0":
         return False
     try:
         if getattr(torch, "_unsloth_transfer_to_npu_applied", False):
             return True
+        # A real CUDA device (dual CUDA+NPU host) keeps its native CUDA path. Checked before the
+        # npu probe below so an older torch_npu's autoload cannot skew the result.
+        if torch.cuda.is_available():
+            return False
         npu = getattr(torch, "npu", None)
         if npu is None:
             # Only torch_npu >= 2.5.1 autoloads the namespace; older wheels need an explicit import.

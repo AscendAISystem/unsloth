@@ -563,7 +563,20 @@ def _fp8_lora_dequant(w8, w_inv, dtype):
         )
     else:
         decoded = w8.float()
-    return (decoded * w_inv).to(dtype)
+    if w_inv.dim() == 2 and w_inv.shape[0] == 1:
+        # A [1, L] scale aligns with the axis of length L in `decoded` — and the three call sites
+        # differ: fwd/accum feed a weight whose FIRST dim is L (rowwise scale per output feature,
+        # decoded [N, K] / [K, N]), dgrad a weight whose LAST dim is L (per input feature, decoded
+        # [N, K]). Transpose only when L is the first axis; a plain multiply broadcasts it along the
+        # last axis for dgrad. (In this module both are the same tensorwise scalar expanded, but the
+        # broadcast axis still decides whether a non-square weight raises.)
+        if w_inv.shape[1] == decoded.shape[0]:
+            decoded = decoded * w_inv.t()
+        else:
+            decoded = decoded * w_inv
+    else:
+        decoded = decoded * w_inv
+    return decoded.to(dtype)
 
 
 @_opaque_under_compile("fp8_lora_fwd", _fwd_fake)
@@ -703,9 +716,11 @@ def fp8_lora_accum(
         # (no activation quantization), so only the weight dequant scale applies to the raw product.
         if transpose_weight:
             w8 = fp8_transpose(w8)
-        Wd = _fp8_lora_dequant(w8, w_inv, torch.float32)  # [N, K]
+        Wd = _fp8_lora_dequant(w8, w_inv, torch.float32)  # [N, K], w_inv already applied once
         raw = torch.matmul(x.float(), Wd.t())  # [M, N] fp32
-        return (raw * w_inv + delta.float()).to(delta.dtype)
+        # w_inv was folded into the dequant above; applying it again here double-scales the weight
+        # (matches the CUDA epilogue, which applies w_inv exactly once).
+        return (raw + delta.float()).to(delta.dtype)
     if transpose_weight:
         w8 = fp8_transpose(w8)
     if w_inv.dim() == 2:

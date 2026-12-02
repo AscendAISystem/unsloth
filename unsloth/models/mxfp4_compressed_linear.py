@@ -61,9 +61,13 @@ def mxfp4_solution(device = None):
     the CUDA fused / zoo kernels (which have no Ascend equivalent; performance-degraded). Every
     other backend keeps the fused path (G5).
     """
-    dev_type = torch.device(device).type if device is not None else (
-        torch.device("npu").type if torch.npu.is_available() else "cuda"
-    )
+    if device is not None:
+        dev_type = torch.device(device).type
+    else:
+        # Defensive probe: torch.npu has no namespace on a pure-CUDA host, so a bare
+        # torch.npu.is_available() would raise (AttributeError) instead of falling back to cuda.
+        npu = getattr(torch, "npu", None)
+        dev_type = torch.device("npu").type if npu is not None and bool(npu.is_available()) else "cuda"
     if dev_type == "npu":
         return _Mxfp4Solution("npu_mx_quant")
     return _Mxfp4Solution("cuda_mxfp4_fused")
@@ -105,7 +109,7 @@ def _operand_device_guard(tensor):
     """Make ``tensor``'s GPU current: torch.ldexp (>= 2.11) launches on the current device, so split-model operands
     decode garbage or fault otherwise. Compiled code gets Inductor's own guard."""
     device = tensor.device
-    if device.index is None or device.type not in ("cuda", "xpu") or torch.compiler.is_compiling():
+    if device.index is None or device.type not in ("cuda", "xpu", "npu") or torch.compiler.is_compiling():
         return contextlib.nullcontext()
     guard = getattr(getattr(torch, device.type, None), "device", None)
     return contextlib.nullcontext() if guard is None else guard(device)

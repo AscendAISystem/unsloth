@@ -418,14 +418,17 @@ def int4_dequantize(
     out = None,
 ):
     dtype = dtype or qs.dtype or torch.bfloat16
+    # Check the repacked layout FIRST: the NPU pure-torch unpack below assumes the checkpoint
+    # layout, so a marlin/tinygemm weight must not fall through it (that would decode the wrong
+    # words silently). Repacked layouts keep the Triton path on every backend.
+    if qs.layout is not None:
+        return _dequant_repacked(packed, qs, dtype, out)
     if packed.device.type == "npu":
         # Ascend NPU (R-27): the fused Triton unpack kernel has no Ascend equivalent; unpack the
         # int4 codes and apply the groupwise scale / zero point in pure torch (performance-degraded).
         # The CUDA/ROCm Triton path below is left untouched (G5).
         result = _int4_dequantize_npu(packed, qs, dtype)
         return result if out is None else out.copy_(result)
-    if qs.layout is not None:
-        return _dequant_repacked(packed, qs, dtype, out)
     compiling = torch.compiler.is_compiling()
     # Traced: data_ptr caches and cached launchers would break the graph.
     (P, S, Z, G), (N, K, KP), (sp, ss, sz), meta = (

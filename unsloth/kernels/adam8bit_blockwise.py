@@ -637,6 +637,15 @@ def _adam_8bit_blockwise_step_npu(
     n2 = (s2 / new2.clamp_min(1e-30)).clamp(0, 1)
     code1 = _nearest_code(q1, n1)
     code2 = _nearest_code(q2, n2)
+    # Keep the first moment's sign (bitsandbytes nudges the code one step towards it): the nearest
+    # code to a tiny first moment can be a zero/opposite-sign value, which would flip the sign on
+    # requantization. Mirrors the Triton kernels' `code_neg != s1_neg` nudge.
+    code1_val = q1[code1]
+    code1 = torch.where(
+        (code1_val < 0) != (s1 < 0),
+        (code1 + torch.where(s1 > 0, 1, -1)).clamp(0, q1.numel() - 1),
+        code1,
+    )
     state1.copy_(code1.reshape(-1)[:n].to(torch.uint8))
     state2.copy_(code2.reshape(-1)[:n].to(torch.uint8))
     absmax1.copy_(new1.reshape(-1))

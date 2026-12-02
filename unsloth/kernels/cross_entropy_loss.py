@@ -557,13 +557,15 @@ def fast_cross_entropy_loss(
         # R-32: 调用点设备分派 — 挂 F.cross_entropy（L4 loss cross_entropy 命中）。与 Triton kernel
         # 相同顺序的 logit transforms（先 scaling 后 softcapping），ignore_index=-100 掩码一致；
         # F.cross_entropy 可微分，反传梯度自动贯通。GPU/CPU 分支保留 Triton（G5）。
+        # Triton 路径返回 fp32 per-token loss；F.cross_entropy 对 bf16 logits 会返回 bf16 loss，
+        # 使随后 loss.sum()/n_items 的累加精度双降 —— 先提 fp32 再算，对齐 Triton 路径。
         logits2d = logits.reshape(batch * seq_len, d)
         labels1d = labels.reshape(-1)
         if logit_scaling != 0:
             logits2d = logits2d * logit_scaling
         if logit_softcapping != 0:
             logits2d = logit_softcapping * torch.tanh(logits2d / logit_softcapping)
-        loss = F.cross_entropy(logits2d, labels1d, reduction = "none", ignore_index = -100)
+        loss = F.cross_entropy(logits2d.float(), labels1d, reduction = "none", ignore_index = -100)
     else:
         loss = Fast_CrossEntropyLoss.apply(
             logits.reshape(batch * seq_len, d),
