@@ -78,14 +78,28 @@ def fast_add_rms_layernorm_inference_ok(X, residual, weight):
     )
 
 
+def _npu_add_rms_norm_available():
+    """torch_npu ships the fused ``npu_add_rms_norm`` op (else the torch reference fallback is used).
+
+    Not all torch_npu builds / NPU archs expose every fused op; probe the attribute instead of
+    assuming 910B3 (A2). Importing torch_npu here is a no-op once imported (R-24).
+    """
+    try:
+        import torch_npu
+    except Exception:
+        return False
+    return getattr(torch_npu, "npu_add_rms_norm", None) is not None
+
+
 def _fast_add_rms_layernorm_npu(X, residual, weight, eps, add):
     """Ascend NPU: fused residual add + RMSNorm via torch_npu.npu_add_rms_norm (R-24).
 
     Mirrors the Triton semantics: ``residual = X + residual`` (``add=False``: ``residual = X``),
     then ``X = RMSNorm(residual) * weight`` in place. Returns X.
+    When torch_npu lacks ``npu_add_rms_norm`` (a future A3/A5 arch or older torch_npu), falls
+    back to the equivalent torch math (``X + residual`` then ``F.rms_norm``), keeping the same
+    in-place X / residual contract; the 910B3 fused-op path is untouched.
     """
-    import torch_npu
-
     # torch_npu.npu_add_rms_norm requires X / residual / weight to share one dtype, while the
     # decode scratch residual is float32 (llama.py scratch buffers); cast the residual to X's
     # compute dtype so the fused op does not raise AclNN_Parameter_Error(EZ1001) on bf16 X.
@@ -99,11 +113,21 @@ def _fast_add_rms_layernorm_npu(X, residual, weight, eps, add):
     # weight must share X's compute dtype too: an fp32 RMSNorm weight with bf16 X / residual
     # raises AclNN EZ1001 as well, so align it (a no-op cast when it already matches).
     w = weight.to(X.dtype) if weight.dtype != X.dtype else weight
-    if add:
-        y, _, rnew = torch_npu.npu_add_rms_norm(X, res, w, float(eps))
+    if _npu_add_rms_norm_available():
+        import torch_npu
+
+        if add:
+            y, _, rnew = torch_npu.npu_add_rms_norm(X, res, w, float(eps))
+        else:
+            zeros = torch.zeros_like(res, dtype = X.dtype)
+            y, _, rnew = torch_npu.npu_add_rms_norm(X, zeros, w, float(eps))
     else:
-        zeros = torch.zeros_like(res, dtype = X.dtype)
-        y, _, rnew = torch_npu.npu_add_rms_norm(X, zeros, w, float(eps))
+        # Reference fallback: residual = X + residual (add=False: residual = X), then
+        # X = RMSNorm(residual) * weight. `h` must not alias X (X.copy_ below would clobber
+        # the residual stream), so the add=False path clones.
+        h = (X + res) if add else X.clone()
+        rnew = h
+        y = torch.nn.functional.rms_norm(h, (X.shape[-1],), w, float(eps))
     X.copy_(y)
     residual.copy_(rnew)
     return X

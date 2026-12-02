@@ -37,6 +37,8 @@ import sys
 
 import torch
 
+from ..device_type import npu_is_available
+
 FLASH_ADAMW_NAME = "adamw_flash"
 _FLASH_ADAMW_PLACEHOLDER = "adamw_torch"
 _FLASH_ADAMW_MARKER = "unsloth_adamw_flash"
@@ -80,12 +82,9 @@ def _parse_optim_args(optim_args):
 
 
 def _is_npu_available():
-    if not hasattr(torch, "npu"):
-        return False
-    try:
-        return bool(torch.npu.is_available())
-    except Exception:
-        return False
+    """True on an Ascend NPU host. Converged to ``device_type.npu_is_available()`` (R-46) —
+    same semantics, one shared probe."""
+    return npu_is_available()
 
 
 def _get_flash_adamw_class():

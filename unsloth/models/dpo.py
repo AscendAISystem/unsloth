@@ -24,6 +24,8 @@ import weakref
 
 import torch
 
+from ..device_type import npu_is_available
+
 
 def PatchDPOTrainer():
     return
@@ -95,12 +97,9 @@ _FLOAT_HEAD_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float6
 
 
 def _npu_available():
-    """Ascend NPU present and usable (R-47). ``torch.npu`` is absent on CUDA/CPU hosts."""
-    try:
-        npu = getattr(torch, "npu", None)
-        return npu is not None and bool(npu.is_available())
-    except Exception:
-        return False
+    """Ascend NPU present and usable (R-47). Converged to ``device_type.npu_is_available()``:
+    ``torch.npu`` is absent on CUDA/CPU hosts and the shared probe guards that."""
+    return npu_is_available()
 
 
 def fused_preference_loss_enabled():

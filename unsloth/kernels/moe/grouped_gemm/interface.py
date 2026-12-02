@@ -11,7 +11,7 @@ import warnings
 from typing import Optional
 from dataclasses import asdict
 from unsloth import DEVICE_TYPE
-from unsloth.device_type import cuda_visible_capabilities
+from unsloth.device_type import cuda_visible_capabilities, npu_is_available
 from unsloth.kernels.utils import torch_gpu_device
 
 import torch
@@ -59,12 +59,9 @@ _torch_npu_checked = False
 
 
 def _npu_available():
-    """Ascend NPU present and usable; ``torch.npu`` is absent on CUDA/CPU hosts."""
-    try:
-        npu = getattr(torch, "npu", None)
-        return npu is not None and bool(npu.is_available())
-    except Exception:
-        return False
+    """Ascend NPU present and usable. Converged to ``device_type.npu_is_available()`` (R-12):
+    ``torch.npu`` is absent on CUDA/CPU hosts and the shared probe guards that."""
+    return npu_is_available()
 
 
 def _npu_grouped_matmul_api():

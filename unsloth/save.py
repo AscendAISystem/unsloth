@@ -114,7 +114,7 @@ from .models.inkling2 import (
     save_inkling2_merged_16bit,
 )
 from .ollama_template_mappers import OLLAMA_TEMPLATES, MODEL_TO_OLLAMA_TEMPLATE_MAPPER
-from .device_type import clean_gpu_cache
+from .device_type import clean_gpu_cache, npu_is_available
 from transformers import ProcessorMixin, PreTrainedTokenizerBase
 from huggingface_hub import HfApi
 
@@ -9202,8 +9202,9 @@ def _offload_model_for_quantize_subprocess(model):
     """Best-effort: move the model's weights off the GPU before the quantized export loads its own copy from disk, so the GPUs need not hold both. Returns an opaque token for ``_restore_model_after_quantize_subprocess`` (None if nothing moved). A single-device CUDA/XPU/NPU model goes ``.to("cpu")`` and is restored with ``.to(device)``. An accelerate-dispatched model (a multi-GPU ``device_map`` shard) has its hooks removed and is moved to CPU, restored by replaying the dispatch: a plain ``.to("cpu")`` is invalid there, which is why the old single-device-only move left every GPU holding a full copy. A map spilling to CPU is still released, but disk/meta targets are left alone, since accelerate keeps those parameters off the model and moving would materialize the whole checkpoint. Quantized (bnb) models are attempted too rather than skipped, because Unsloth exports load 4-bit by DEFAULT and skipping them left a shard on every GPU. transformers refuses ``.to()`` for some bitsandbytes builds and that refusal raises before anything moves, so the failure path restores the model and returns None, the old behaviour. Ascend NPU (R-49, 换配置): the same offload is applied so an NPU export does not hold the model and the subprocess copy at once; CUDA/XPU paths are unchanged."""
     try:
         def _is_npu_available():
-            """Ascend NPU present and usable (R-49): torch.npu may be absent on CUDA/CPU hosts."""
-            return hasattr(torch, "npu") and bool(torch.npu.is_available())
+            """Ascend NPU present and usable (R-49). Converged to
+            ``device_type.npu_is_available()`` — ``torch.npu`` may be absent on CUDA/CPU hosts."""
+            return npu_is_available()
 
         _has_xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
         _has_npu = _is_npu_available()

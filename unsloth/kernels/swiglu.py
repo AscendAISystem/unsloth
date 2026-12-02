@@ -50,12 +50,29 @@ def _fg_kernel(
     tl.store(h + offsets, h_row, mask = mask)
 
 
+def _npu_swiglu_available():
+    """torch_npu ships the fused ``npu_swiglu`` op (else the torch reference fallback is used).
+
+    Not all torch_npu builds / NPU archs expose every fused op; probe the attribute instead of
+    assuming 910B3 (A2). Importing torch_npu here is a no-op once imported (R-21).
+    """
+    try:
+        import torch_npu
+    except Exception:
+        return False
+    return getattr(torch_npu, "npu_swiglu", None) is not None
+
+
 def swiglu_fg_kernel(e, g):
     if e.device.type == "npu":
-        # Ascend NPU: fused SwiGLU (silu(e) * g) via torch_npu.npu_swiglu (R-21).
-        import torch_npu
+        # Ascend NPU: fused SwiGLU (silu(e) * g) via torch_npu.npu_swiglu (R-21). When the
+        # op is missing (a future A3/A5 arch or older torch_npu), fall back to the exact
+        # reference math ``silu(e) * g``; the 910B3 fused-op path is untouched.
+        if _npu_swiglu_available():
+            import torch_npu
 
-        return torch_npu.npu_swiglu(torch.cat((e, g), dim = -1), dim = -1)
+            return torch_npu.npu_swiglu(torch.cat((e, g), dim = -1), dim = -1)
+        return torch.nn.functional.silu(e) * g
     batch, seq_len, hd = e.shape
     n_elements = e.numel()
     h = torch.empty((batch, seq_len, hd), dtype = e.dtype, device = e.device)

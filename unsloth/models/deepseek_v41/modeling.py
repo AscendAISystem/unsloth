@@ -23,6 +23,7 @@ from functools import lru_cache
 import torch
 import torch.nn.functional as F
 from torch import nn
+from ...device_type import npu_is_available
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
@@ -173,12 +174,9 @@ def sparse_attn_reference(q, kv, attn_sink, topk_idxs, softmax_scale):
 
 
 def _npu_available():
-    """Ascend NPU present and usable (R-47). ``torch.npu`` is absent on CUDA/CPU hosts."""
-    try:
-        npu = getattr(torch, "npu", None)
-        return npu is not None and bool(npu.is_available())
-    except Exception:
-        return False
+    """Ascend NPU present and usable (R-47). Converged to ``device_type.npu_is_available()``:
+    ``torch.npu`` is absent on CUDA/CPU hosts and the shared probe guards that."""
+    return npu_is_available()
 
 
 def _resolve_sparse_attn():

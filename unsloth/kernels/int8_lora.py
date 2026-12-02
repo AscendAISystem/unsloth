@@ -25,6 +25,7 @@ from typing import Optional
 import torch
 
 from ..rocm_build import is_rocm_torch
+from ..device_type import npu_is_available
 from . import fp8_lora as _fp8
 from .fp8_lora import (
     Fp8LoRABaseState,
@@ -78,8 +79,11 @@ def int8_lora_solution(device = None):
     (dequantize_weight) and multiplied with a plain matmul (performance-degraded vs the Triton
     int8 GEMM, which has no Ascend equivalent). Every other backend keeps the Triton path (G5).
     """
+    # Bare ``torch.npu.is_available()`` raises AttributeError on CUDA/CPU-only hosts where the
+    # ``torch.npu`` namespace is absent; device_type.npu_is_available() probes it defensively.
+    # CUDA branch ("cuda") and the ``dev_type == "npu"`` dispatch are unchanged (G5).
     dev_type = torch.device(device).type if device is not None else (
-        torch.device("npu").type if torch.npu.is_available() else "cuda"
+        "npu" if npu_is_available() else "cuda"
     )
     if dev_type == "npu":
         return _Int8LoRASolution("npu_int8_dequant_matmul")

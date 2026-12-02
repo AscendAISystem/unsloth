@@ -28,7 +28,11 @@ _NCCL_TO_HCCL_ENV = (
 
 def _npu_available():
     """NPU present and usable, with NO real CUDA device. On a dual CUDA+NPU host the process is
-    running on CUDA, so the HCCL mirror must not fire and the NCCL defaults must still apply."""
+    running on CUDA, so the HCCL mirror must not fire and the NCCL defaults must still apply.
+
+    Deliberately NOT converged to ``device_type.npu_is_available()``: that probe reports True on
+    a dual CUDA+NPU host too, which would wrongly mirror NCCL_* onto HCCL_* for a CUDA process.
+    This dual-host guard is unique to nccl_env and must stay here."""
     try:
         import torch
         if torch.cuda.is_available():

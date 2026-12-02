@@ -11,6 +11,8 @@ import os
 
 import torch
 
+from ..device_type import npu_is_available
+
 __all__ = [
     "maybe_activate_flash_attention_impl",
     "deactivate_flash_attention_impl",
@@ -110,14 +112,9 @@ def _current_impl():
 
 
 def _npu_active():
-    """True on an Ascend NPU host (torch_npu usable)."""
-    npu = getattr(torch, "npu", None)
-    if npu is None:
-        return False
-    try:
-        return bool(npu.is_available())
-    except Exception:
-        return False
+    """True on an Ascend NPU host (torch_npu usable). Converged to
+    ``device_type.npu_is_available()`` (R-37) — same semantics, one shared probe."""
+    return npu_is_available()
 
 
 def _device_majors():

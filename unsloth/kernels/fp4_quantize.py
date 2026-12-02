@@ -15,6 +15,8 @@ import os
 
 import torch
 
+from ..device_type import npu_is_available
+
 __all__ = [
     "NVFP4_WEIGHT_QUANT_ENV",
     "MXFP4_WEIGHT_QUANT_ENV",
@@ -59,8 +61,11 @@ def fp4_quantize_solution(device = None):
     via a CPU roundtrip of the small scale tensors). Every other backend keeps the float8 scales
     (G5). R-19 / R-26 (NVIDIA Blackwell NVFP4 QAT / linear) degrade to MXFP4 / bf16 on NPU.
     """
+    # Bare ``torch.npu.is_available()`` raises AttributeError on CUDA/CPU-only hosts where the
+    # ``torch.npu`` namespace is absent; device_type.npu_is_available() probes it defensively.
+    # CUDA branch ("cuda") and the ``dev_type == "npu"`` dispatch are unchanged (G5).
     dev_type = torch.device(device).type if device is not None else (
-        torch.device("npu").type if torch.npu.is_available() else "cuda"
+        "npu" if npu_is_available() else "cuda"
     )
     if dev_type == "npu":
         return _FP4QuantizeSolution("npu_fp4_quantize")

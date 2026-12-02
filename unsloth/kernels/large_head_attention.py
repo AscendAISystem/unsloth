@@ -15,6 +15,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..device_type import npu_is_available
+
 try:
     from triton.tools.tensor_descriptor import TensorDescriptor
 except ImportError:  # Triton < 3.4
@@ -41,12 +43,9 @@ _ROCM_ARCHS = ("gfx906",)
 
 
 def _is_npu_available():
-    if not hasattr(torch, "npu"):
-        return False
-    try:
-        return bool(torch.npu.is_available())
-    except Exception:
-        return False
+    """True on an Ascend NPU host. Converged to ``device_type.npu_is_available()`` (A08) —
+    same semantics, one shared probe."""
+    return npu_is_available()
 
 
 def _rocm_arch_allowed(device):

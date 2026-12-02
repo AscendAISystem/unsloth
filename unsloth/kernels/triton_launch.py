@@ -11,6 +11,8 @@ import os
 import torch
 import triton
 
+from ..device_type import npu_is_available
+
 __all__ = [
     "launch",
     "relaunch",
@@ -36,14 +38,9 @@ if _raw_stream is None:
 
 
 def _npu_active():
-    """True on an Ascend NPU host (torch_npu usable)."""
-    npu = getattr(torch, "npu", None)
-    if npu is None:
-        return False
-    try:
-        return bool(npu.is_available())
-    except Exception:
-        return False
+    """True on an Ascend NPU host (torch_npu usable). Converged to
+    ``device_type.npu_is_available()`` (R-35) — same semantics, one shared probe."""
+    return npu_is_available()
 
 
 _ENABLED = (

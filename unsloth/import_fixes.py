@@ -36,20 +36,18 @@ import functools
 import inspect
 import types
 
+from .device_type import npu_is_available
+
 # Values of UNSLOTH_ENABLE_LOGGING that turn verbose output on, everywhere in Unsloth.
 _UNSLOTH_LOGGING_ON = ("1", "True", "true")
 
 
 def _npu_available():
-    """True when this process can use an Ascend NPU (torch.npu usable). The monkey-patch layer
-    (R-40) conditions CUDA-only fixes on CUDA; this is the portable NPU probe they use to skip
-    on Ascend hosts while keeping the CUDA branches for GPU hosts (G5)."""
-    try:
-        import torch
-        npu = getattr(torch, "npu", None)
-        return npu is not None and bool(npu.is_available())
-    except Exception:
-        return False
+    """True when this process can use an Ascend NPU (torch.npu usable). Converged to
+    ``device_type.npu_is_available()`` (R-40): the monkey-patch layer conditions CUDA-only fixes
+    on CUDA; this is the portable NPU probe they use to skip on Ascend hosts while keeping the
+    CUDA branches for GPU hosts (G5)."""
+    return npu_is_available()
 
 
 def unsloth_logging_enabled():

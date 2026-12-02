@@ -1137,11 +1137,50 @@ def _fast_rms_layernorm_untraced(
     return Fast_RMS_Layernorm.apply(X, W, eps, gemma, save_output, reuse_grad)
 
 
+def _npu_rms_norm_available():
+    """torch_npu ships the fused ``npu_rms_norm`` op (else the torch reference fallback is used).
+
+    Not all torch_npu builds / NPU archs expose every fused op; probe the attribute instead of
+    assuming 910B3 (A2). Importing torch_npu here is safe: it is a no-op once imported, and the
+    probe result decides forward-path selection only (R-24/R-38).
+    """
+    try:
+        import torch_npu
+    except Exception:
+        return False
+    return getattr(torch_npu, "npu_rms_norm", None) is not None
+
+
+def _npu_rms_norm_backward_available():
+    """torch.ops.npu ships ``npu_rms_norm_backward`` (else the manual RMSNorm gradient is used)."""
+    return getattr(getattr(torch.ops, "npu", None), "npu_rms_norm_backward", None) is not None
+
+
+def _rms_norm_backward_reference(dY, X, weight, eps):
+    """Manual RMSNorm gradient, the fallback when ``npu_rms_norm_backward`` is missing.
+
+    ``y = x * r * w`` with ``r = rsqrt(mean(x^2) + eps)`` (``weight`` already carries the
+    Gemma ``W + 1`` adjustment), so:
+        dL/dx_j = d_j * r - x_j * r^3 * mean(d * x)   with d = dL/dy * w
+        dL/dw   = sum over rows of (dL/dy * x * r)
+    Same math as the fused op; the 910B3 path is untouched when the op exists.
+    """
+    m = (X * X).mean(dim = -1, keepdim = True)
+    r = torch.rsqrt(m + eps)
+    d = dY * weight
+    dX = d * r - X * (r * r * r) * (d * X).mean(dim = -1, keepdim = True)
+    dW = (dY * X * r).sum(dim = 0)
+    return dX, dW
+
+
 class Fast_RMS_Layernorm_NPU(torch.autograd.Function):
     """RMSNorm on Ascend NPU via ``torch_npu.npu_rms_norm`` + ``npu_rms_norm_backward``.
 
     The CUDA/ROCm Triton path above is left untouched (G5). Gemma's ``W + 1`` scaling is
     folded into the gamma argument so one fused kernel covers the plain and Gemma variants.
+    When torch_npu does not ship the fused ops (a future A3/A5 arch or older torch_npu),
+    forward falls back to ``torch.nn.functional.rms_norm`` and backward to the manual
+    ``_rms_norm_backward_reference``; the FSDP2 independent-copy logic is preserved in both.
     """
 
     @staticmethod
@@ -1149,8 +1188,6 @@ class Fast_RMS_Layernorm_NPU(torch.autograd.Function):
         shape = X.shape
         dim = shape[-1]
         X2 = X.reshape(-1, dim).contiguous()
-        import torch_npu
-
         weight = (W + 1.0) if gemma else W
         weight = weight.contiguous()
         # FSDP2 (accelerate's fully_shard on NPU) swaps the sharded param for a gathered
@@ -1163,18 +1200,33 @@ class Fast_RMS_Layernorm_NPU(torch.autograd.Function):
             _aliases_w = False
         if _aliases_w:
             weight = weight.clone()
-        Y, rstd = torch_npu.npu_rms_norm(X2, weight, float(eps))
         ctx.gemma = gemma
         ctx.train_w = bool(train_w)
-        ctx.save_for_backward(X2, weight, rstd)
+        ctx.eps = float(eps)
+        if _npu_rms_norm_available():
+            import torch_npu
+
+            Y, rstd = torch_npu.npu_rms_norm(X2, weight, float(eps))
+            ctx.use_reference = False
+            ctx.save_for_backward(X2, weight, rstd)
+        else:
+            # Reference fallback: same forward math via torch.nn.functional.rms_norm
+            # (autograd-visible; backward uses the manual gradient below).
+            Y = torch.nn.functional.rms_norm(X2, (dim,), weight, float(eps))
+            ctx.use_reference = True
+            ctx.save_for_backward(X2, weight)
         return Y.view(*shape)
 
     @staticmethod
     def backward(ctx, dY):
-        X2, weight, rstd = ctx.saved_tensors
+        X2, weight = ctx.saved_tensors[0], ctx.saved_tensors[1]
         dim = X2.shape[-1]
         dY2 = dY.reshape(-1, dim).contiguous()
-        dX, dW = torch.ops.npu.npu_rms_norm_backward(dY2, X2, weight, rstd)
+        if not ctx.use_reference and _npu_rms_norm_backward_available():
+            rstd = ctx.saved_tensors[2]
+            dX, dW = torch.ops.npu.npu_rms_norm_backward(dY2, X2, weight, rstd)
+        else:
+            dX, dW = _rms_norm_backward_reference(dY2, X2, weight, ctx.eps)
         return dX.view(*dY.shape), (dW if ctx.train_w else None), None, None, None
 
 

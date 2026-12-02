@@ -24,6 +24,8 @@ import weakref
 
 import torch
 
+from ..device_type import npu_is_available
+
 
 # Test override: True/False force graphs on/off; None follows the env var and RL/Studio scopes.
 ENABLED = None
@@ -115,11 +117,9 @@ def enabled():
 
 
 def _is_npu_available():
-    try:
-        npu = getattr(torch, "npu", None)
-        return npu is not None and bool(npu.is_available())
-    except Exception:
-        return False
+    """True on an Ascend NPU host (torch_npu usable). Converged to
+    ``device_type.npu_is_available()`` (C06) — same semantics, one shared probe."""
+    return npu_is_available()
 
 
 def _new_graph():

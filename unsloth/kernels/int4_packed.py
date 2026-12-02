@@ -24,6 +24,7 @@ import triton
 import triton.language as tl
 
 from ..rocm_build import is_rocm_torch as _is_rocm_torch
+from ..device_type import npu_is_available
 
 __all__ = [
     "Int4QuantState",
@@ -355,8 +356,11 @@ def int4_matmul_solution(device = None):
     (performance-degraded vs the fused Triton GEMV / vLLM Marlin kernels, which have no Ascend
     equivalent). Every other backend keeps the fused kernels (G5).
     """
+    # Bare ``torch.npu.is_available()`` raises AttributeError on CUDA/CPU-only hosts where the
+    # ``torch.npu`` namespace is absent; device_type.npu_is_available() probes it defensively.
+    # CUDA branch ("cuda") and the ``dev_type == "npu"`` dispatch are unchanged (G5).
     dev_type = torch.device(device).type if device is not None else (
-        torch.device("npu").type if torch.npu.is_available() else "cuda"
+        "npu" if npu_is_available() else "cuda"
     )
     if dev_type == "npu":
         return _Int4Solution("npu_int4_unpack_matmul")
