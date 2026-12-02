@@ -157,6 +157,9 @@ def _vllm_engine_device():
         from unsloth_zoo.vllm_utils import get_target_device
         return get_target_device()
     except Exception:
+        # Ascend NPU resolves to npu:0 via vllm-ascend (R-45); CUDA keeps the cuda:0 fallback (G5).
+        if torch.npu.is_available():
+            return torch.device("npu", 0)
         return torch.device("cuda", 0)
 
 
