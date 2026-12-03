@@ -119,6 +119,12 @@ def _npu_grouped_matmul(x_groups, w_groups, x_dtype):
     x_groups[i] is (m_i, K); w_groups[i] is (K, N); returns a list of (m_i, N) tensors. Called
     inside ``GroupedGemm`` (an autograd.Function), so the returned values carry no graph; the
     backward is computed by the dX / dW NPU branches below.
+
+    Empty expert groups (m_i == 0, from token-choice + capacity) are handled: verified on
+    910B3 / torch_npu 2.10.0.post7 (2026-12-03) — ``npu_grouped_matmul(group_type=-1)`` returns a
+    (0, N) row for an empty group (values on non-empty groups match the per-expert torch matmul),
+    and it also returns all (0, N) when every group is empty. The torch fallback below is empty-safe
+    by construction (0-row matmul yields 0 rows).
     """
     op = _npu_grouped_matmul_api()
     if op is not None:
