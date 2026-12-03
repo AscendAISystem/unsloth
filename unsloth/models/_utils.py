@@ -3535,6 +3535,7 @@ def _run_temporary_patches(phase):
         else:
             completed.append(temporary_patch)
 
+    from unsloth.device_type import DEVICE_TYPE
     # Ascend NPU (W18 放行 4bit / R-44): unsloth_zoo's patch_bitsandbytes_linear4bit_forward rewrites
     # the `bitsandbytes` alias's Linear4bit.forward in place on every phase (init / pre_compile /
     # post_compile) with a wrapper written for the REAL bitsandbytes calling convention: it passes
