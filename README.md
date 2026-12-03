@@ -274,6 +274,26 @@ Install torchao first on Windows: `--torch-backend` looks for it only on the PyT
 See our [Blackwell guide](https://unsloth.ai/docs/blog/fine-tuning-llms-with-blackwell-rtx-50-series-and-unsloth) and [DGX Spark guide](https://unsloth.ai/docs/blog/fine-tuning-llms-with-nvidia-dgx-spark-and-unsloth). <br>
 To install Unsloth on **AMD** and **Intel** GPUs, follow our [AMD Guide](https://unsloth.ai/docs/basics/amd), [NPU Guide](https://unsloth.ai/docs/get-started/install/amd/amd-npu), and [Intel Guide](https://unsloth.ai/docs/get-started/install/intel).
 
+#### Ascend NPU (Huawei 昇腾):
+Unsloth also runs on **Huawei Ascend NPUs** (validated on Ascend 910B3) via a CPU-only PyTorch build plus `torch_npu`, the CANN toolkit and the Ascend Triton backend. This is a **separate backend from AMD's Ryzen AI NPU** — the [NPU Guide](https://unsloth.ai/docs/get-started/install/amd/amd-npu) above covers AMD only. See the [Ascend NPU installation guide](docs/ascend_installation.md) for the full route A version matrix, environment variables, `transfer_to_npu` behaviour and known limitations.
+
+Quick install (route A):
+```bash
+# 0) Install the CANN toolkit system-wide first (reference: CANN 9.2.0) — see the guide.
+# 1) CPU-only torch, then the matching torch_npu backend.
+pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+pip install torch-npu
+
+# 2) Unsloth from this repository (install.sh detects Ascend and points here).
+pip install -e . --no-deps
+
+# 3) Optional: vLLM + Ascend backend for RL rollouts / fast inference.
+pip install vllm-ascend
+
+# 4) Ascend Triton backend (Huawei mirror; see the guide for the index URL).
+pip install triton-ascend
+```
+
 ## 📒 Free Notebooks
 
 Train for free with our notebooks.

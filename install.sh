@@ -8,6 +8,16 @@ set -e
 # exit otherwise breaks curl's pipe. Do not add `exec < /dev/null` (closes the piped source).
 _unsloth_main() {
 
+# ── Ascend NPU (Huawei) guard ──
+# This installer targets NVIDIA CUDA (and AMD ROCm); the Ascend path is pip-only and lives
+# in docs/ascend_installation.md. On a Huawei Ascend NPU host, print a pointer and stop
+# before any of the CUDA detection / installation logic below runs. That logic is untouched.
+if [ -d /dev/davinci_manager ] || ls /dev/davinci* >/dev/null 2>&1; then
+    printf '%s\n' "Ascend NPU detected: see docs/ascend_installation.md for installation."
+    printf '%s\n' "This installer is CUDA/ROCm-only; follow the pip guide in docs/ascend_installation.md instead."
+    exit 0
+fi
+
 # ── Output style (aligned with studio/setup.sh) ──
 RULE=""
 _rule_i=0

@@ -205,6 +205,17 @@ triton = [
     "triton-windows>=3.8.0.post28 ; (sys_platform == 'win32') and platform_machine == 'ARM64'",
 ]
 
+# Ascend NPU (Huawei) runtime. The exact version matrix (torch_npu / triton-ascend /
+# vllm-ascend) depends on the installed CANN release — see docs/ascend_installation.md
+# for the pinned route A combination. Bounds are deliberately loose here because the
+# matching wheels are CANN-version-specific; the CPU-only torch build itself is
+# installed separately (torch==2.10.0+cpu) before torch_npu. triton-ascend resolves
+# from the Huawei PyPI mirror (see the guide for the index URL).
+ascend = [
+    "torch-npu>=2.10.0 ; sys_platform == 'linux'",
+    "triton-ascend>=3.0.0 ; sys_platform == 'linux'",
+]
+
 huggingfacenotorch = [
     "unsloth_zoo>=2026.11.12",
     "wheel>=0.42.0",

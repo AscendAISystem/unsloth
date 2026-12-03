@@ -13,8 +13,27 @@ try: import torch
 except: raise ImportError('Install torch via `pip install torch`')
 from packaging.version import Version as V
 import re
+import glob
 v = V(re.match(r"[0-9\.]{3,}", torch.__version__).group(0))
 cuda = str(torch.version.cuda)
+# ── Ascend NPU (Huawei 昇腾) guard ──
+# This script only prints the NVIDIA CUDA pip command. On an Ascend NPU host the runtime is
+# CPU-only torch + torch_npu (torch.version.cuda is None) and the CUDA checks below would
+# raise. Detect torch_npu or Ascend device nodes and point at the in-repo guide instead.
+# The CUDA path below is left untouched.
+if cuda == "None":
+    _ascend_npu_detected = False
+    try:
+        import torch_npu  # noqa: F401
+        _ascend_npu_detected = True
+    except Exception:
+        _ascend_npu_detected = bool(glob.glob("/dev/davinci*"))
+    if _ascend_npu_detected:
+        print(
+            "Ascend NPU detected: install Unsloth for Ascend via docs/ascend_installation.md "
+            "(CPU-only torch + torch_npu + CANN + `pip install -e .`)."
+        )
+        raise SystemExit(0)
 is_ampere = torch.cuda.get_device_capability()[0] >= 8
 USE_ABI = torch._C._GLIBCXX_USE_CXX11_ABI
 if cuda not in ("11.8", "12.1", "12.4", "12.6", "12.8", "13.0"): raise RuntimeError(f"CUDA = {cuda} not supported!")
