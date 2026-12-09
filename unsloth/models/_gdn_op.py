@@ -283,3 +283,43 @@ def _self_check_varlen(q, k, v, g, beta):
         and torch.equal(out[0], ref)
         and all(torch.equal(a, b) for a, b in zip(got_g, ref_g))
     )
+
+
+def patch_gdn_npu(model):
+    """Ascend NPU post-load routing: point every GatedDeltaNet instance's chunk kernel at the
+    NPU adapter (``_gdn_chunk_adapter`` in ``_block_compile``) so eager inference hits the
+    pure-forward ``npu_chunk_gated_delta_rule``. transformers captures the chunk kernel into
+    each instance at ``__init__``, so this must run after the model is built; the loader wires
+    it through ``PreTrainedModel.from_pretrained`` (and it is safe to call again — each
+    instance decides once, stored in ``_unsloth_gdn_npu_routed``).
+
+    No-op off NPU / without the op; when the shape range is unsupported the raw reference
+    kernel is kept. Training (grad enabled) still falls back inside the adapter. Returns the
+    number of GDN instances routed.
+    """
+    from ._gdn_npu import _npu_op_available, _npu_shape_ok
+
+    if not _npu_op_available():
+        return 0
+    from ._block_compile import _gdn_chunk_adapter
+
+    routed = 0
+    for module in model.modules():
+        gdn = getattr(module, "linear_attn", None)
+        if gdn is None or gdn.__dict__.get("_unsloth_gdn_npu_routed", False):
+            continue
+        gdn.__dict__["_unsloth_gdn_npu_routed"] = True
+        scan = gdn.__dict__.get("chunk_gated_delta_rule")
+        if not callable(scan) or getattr(scan, "_unsloth_block_adapter", False):
+            continue
+        qk_heads = getattr(gdn, "num_k_heads", None) or getattr(gdn, "num_v_heads", None)
+        if not _npu_shape_ok(
+            qk_heads,
+            getattr(gdn, "num_v_heads", None),
+            getattr(gdn, "head_k_dim", None),
+            getattr(gdn, "head_v_dim", None),
+        ):
+            continue
+        gdn.__dict__["chunk_gated_delta_rule"] = _gdn_chunk_adapter(scan)
+        routed += 1
+    return routed

@@ -1770,6 +1770,35 @@ def _gdn_chunk_adapter(original):
         cu_seqlens = (
             kwargs.get("cu_seqlens") if forwarded is None or "cu_seqlens" in forwarded else None
         )
+        # Ascend NPU inference acceleration: the pure-forward npu_chunk_gated_delta_rule takes
+        # the 4D (B, T, H, D) layout directly (varlen-packed 3D conversion + L2 normalisation +
+        # zero initial state). Only eager inference (grad disabled, detached inputs, fresh
+        # prefill with no cache state) — training keeps the fla / transformers reference path
+        # for backward, and a compiled graph is left to its own branches below.
+        if (
+            q.device.type == "npu"
+            and not torch.is_grad_enabled()
+            and not any(t.requires_grad for t in (q, k, v))
+            and q.dim() == 4
+            and k.dim() == 4
+            and v.dim() == 4
+            and g is not None
+            and beta is not None
+            and kwargs.get("initial_state") is None
+            and not kwargs.get("output_final_state", False)
+            # The op always applies L2 normalisation externally; match the reference semantic.
+            and kwargs.get("use_qk_l2norm_in_kernel") is not False
+            and not torch.compiler.is_compiling()
+        ):
+            try:
+                from ._gdn_npu import _npu_op_available, _npu_shape_ok, gdn_chunk_forward_npu
+
+                if _npu_op_available() and _npu_shape_ok(
+                    q.shape[2], v.shape[2], q.shape[3], v.shape[3]
+                ):
+                    return gdn_chunk_forward_npu(q, k, v, g, beta, cu_seqlens=cu_seqlens)
+            except Exception:
+                pass
         if (
             _GDN_OP[0]
             and torch.compiler.is_compiling()

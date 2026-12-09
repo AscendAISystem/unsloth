@@ -1203,6 +1203,44 @@ def _patch_from_pretrained_rope_fix():
 _patch_from_pretrained_rope_fix()
 
 
+def _patch_from_pretrained_gdn_npu():
+    """Ascend NPU: after any model load, install the pure-forward npu_chunk_gated_delta_rule
+    adapter on the GatedDeltaNet (qwen3_5) instances. transformers captures the chunk kernel
+    into each instance at ``__init__``, so it must be wrapped post-load; this covers both the
+    Unsloth loaders and a plain transformers ``from_pretrained`` in the same process. No-op
+    off NPU / without the op; CUDA and CPU loads are untouched (G5)."""
+    try:
+        from ._gdn_npu import _npu_op_available
+    except Exception:
+        return
+    if not _npu_op_available():
+        return
+    import functools
+    from transformers import PreTrainedModel
+
+    original = PreTrainedModel.from_pretrained.__func__
+    if getattr(original, "_unsloth_gdn_npu", False):
+        return
+
+    @functools.wraps(original)
+    def wrapped(cls, *args, **kwargs):
+        output = original(cls, *args, **kwargs)
+        model = output[0] if isinstance(output, tuple) else output
+        try:
+            from ._gdn_op import patch_gdn_npu
+
+            patch_gdn_npu(model)
+        except Exception:
+            pass  # routing is best-effort; never break a model load
+        return output
+
+    wrapped._unsloth_gdn_npu = True
+    PreTrainedModel.from_pretrained = classmethod(wrapped)
+
+
+_patch_from_pretrained_gdn_npu()
+
+
 def _vllm_unavailable_error():
     # vLLM installed but disabled at import (ABI break, needs transformers 5) is not "not installed".
     from unsloth import import_fixes
