@@ -1241,6 +1241,55 @@ def _patch_from_pretrained_gdn_npu():
 _patch_from_pretrained_gdn_npu()
 
 
+def _patch_from_pretrained_moe_npu():
+    """Ascend NPU: make ``select_moe_backend()`` default to ``grouped_mm`` after any model load.
+
+    ``get_forward_moe_backend()`` prefers the compiled cache copy ``unsloth_cached_moe_utils``
+    and selects a backend eagerly while a model is being patched, so re-applying the NPU probe
+    + cache reset after ``from_pretrained`` guarantees both the zoo module and the cache copy
+    resolve grouped_mm before any forward runs. Covers the Unsloth loaders and a plain
+    transformers ``from_pretrained`` in the same process. No-op off NPU; CUDA and CPU loads
+    are untouched (G5)."""
+    try:
+        from ._moe_npu import _npu_available
+    except Exception:
+        return
+    if not _npu_available():
+        return
+    import functools
+    from transformers import PreTrainedModel
+
+    original = PreTrainedModel.from_pretrained.__func__
+    if getattr(original, "_unsloth_moe_npu", False):
+        return
+
+    @functools.wraps(original)
+    def wrapped(cls, *args, **kwargs):
+        output = original(cls, *args, **kwargs)
+        try:
+            from ._moe_npu import patch_moe_backend_npu
+
+            patch_moe_backend_npu()
+        except Exception:
+            pass  # best-effort; never break a model load
+        return output
+
+    wrapped._unsloth_moe_npu = True
+    PreTrainedModel.from_pretrained = classmethod(wrapped)
+
+
+# Install the NPU-aware MoE probe at import time as well: the compiled cache copy is loaded
+# eagerly during ``import unsloth`` and may latch "native_torch" before the first model load,
+# so patch it now (and every from_pretrained re-applies it via the wrapper above).
+try:
+    from ._moe_npu import patch_moe_backend_npu as _patch_moe_backend_npu_impl
+
+    _patch_moe_backend_npu_impl()
+except Exception:
+    pass
+_patch_from_pretrained_moe_npu()
+
+
 def _vllm_unavailable_error():
     # vLLM installed but disabled at import (ABI break, needs transformers 5) is not "not installed".
     from unsloth import import_fixes
