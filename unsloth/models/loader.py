@@ -1249,7 +1249,9 @@ def _patch_from_pretrained_moe_npu():
     + cache reset after ``from_pretrained`` guarantees both the zoo module and the cache copy
     resolve grouped_mm before any forward runs. Covers the Unsloth loaders and a plain
     transformers ``from_pretrained`` in the same process. No-op off NPU; CUDA and CPU loads
-    are untouched (G5)."""
+    are untouched (G5). ``patch_moe_backend_npu()`` also aggregates the routed / fused-swiglu
+    bf16 CUDA-only guards (``_bf16_supported`` -> False, ``_bf16_capable`` -> True), so a
+    fresh model load never trips the zoo's ``torch.cuda.get_device_capability`` probes either."""
     try:
         from ._moe_npu import _npu_available
     except Exception:

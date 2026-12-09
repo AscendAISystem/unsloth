@@ -14,6 +14,19 @@ copy ``unsloth_cached_moe_utils`` that ``get_forward_moe_backend()`` prefers ove
 module. Every access is defensive: on a CUDA / CPU box, or when a zoo symbol is missing,
 ``patch_moe_backend_npu()`` is a silent no-op so ``import unsloth`` and model loading
 never break.
+
+Part 2 — CUDA-only capability probes (same root cause): ``moe_routed._bf16_supported``
+(and the same ``torch.cuda.get_device_capability`` family ``sub_sm80_devices`` /
+``routed_16bit_supported``) and ``moe_fused_swiglu._bf16_capable`` hard-call
+``torch.cuda.get_device_capability``, which returns ``None`` on the NPU and raises a
+``TypeError`` (probed on 910B3 / torch_npu 2.10.0.post7). On the NPU the correct semantics
+are ``_bf16_supported -> False`` (the routed bf16 Triton kernels are CUDA-only, so the bf16
+plan short-circuits and grouped_mm / native runs), ``_bf16_capable -> True`` (NPU supports
+bf16 fused swiglu), ``sub_sm80_devices -> frozenset()`` and ``routed_16bit_supported ->
+True`` (no NPU device is below sm80); every replacement *delegates* to the zoo original
+off-NPU so CUDA / CPU behaviour is unchanged (G5). Installed together with the grouped_mm
+probe by ``patch_moe_backend_npu()`` (which now also calls ``patch_moe_routed_npu()`` and
+``patch_moe_fused_swiglu_npu()``); the loader hooks re-apply them after every model load.
 """
 
 import functools
@@ -21,11 +34,13 @@ import sys
 
 import torch
 
-# Sentinel: set once ``patch_moe_backend_npu`` has run on an NPU host. The patch is
-# re-applied on later calls (cheap, harmless, and needed to re-clear caches after a
-# model load latched them), while every wrapper keeps its own sentinel attribute, so
-# nothing is ever double-wrapped.
+# Sentinels: set once the matching patch has run on an NPU host. Patches are re-applied
+# on later calls (cheap, harmless, and needed to re-clear caches after a model load
+# latched them), while every wrapper keeps its own sentinel attribute, so nothing is ever
+# double-wrapped.
 _MOE_NPU_PATCHED = False
+_MOE_ROUTED_NPU_PATCHED = False
+_MOE_FUSED_SWIGLU_NPU_PATCHED = False
 
 
 def _npu_available():
@@ -136,8 +151,132 @@ def _wrap_cached_moe_utils_loader(zoo):
     return True
 
 
+def _make_bf16_supported_npu(original):
+    """Build the NPU-aware ``moe_routed._bf16_supported`` replacement.
+
+    On the NPU the routed bf16 Triton kernels are CUDA-only, so ``_bf16_supported`` must
+    return False (``_bf16_plan`` then short-circuits and the call falls back to grouped_mm /
+    native). Off-NPU it delegates to the zoo original (cuda capability logic kept, G5). A
+    sentinel attribute makes re-patching idempotent (never nests wrappers)."""
+    def bf16_supported(device):
+        if _npu_available():
+            return False
+        return original(device)
+    bf16_supported._unsloth_moe_npu_bf16_supported = True
+    return bf16_supported
+
+
+def _make_sub_sm80_devices_npu(original):
+    """Build the NPU-aware ``moe_routed.sub_sm80_devices`` replacement.
+
+    No NPU device is below sm80, so the NPU has an empty sub-sm80 set. Off-NPU delegates
+    to the zoo original (which enumerates the CUDA devices below sm80, kept for G5)."""
+    def sub_sm80_devices():
+        if _npu_available():
+            return frozenset()
+        return original()
+    sub_sm80_devices._unsloth_moe_npu_sub_sm80 = True
+    return sub_sm80_devices
+
+
+def _make_routed_16bit_supported_npu(original):
+    """Build the NPU-aware ``moe_routed.routed_16bit_supported`` replacement.
+
+    Equivalent to "not a sub-sm80 device": always True on the NPU. Off-NPU delegates to
+    the zoo original (conserved for G5)."""
+    def routed_16bit_supported(device):
+        if _npu_available():
+            return True
+        return original(device)
+    routed_16bit_supported._unsloth_moe_npu_routed_16bit = True
+    return routed_16bit_supported
+
+
+def _make_bf16_capable_npu(original):
+    """Build the NPU-aware ``moe_fused_swiglu._bf16_capable`` replacement.
+
+    The NPU supports bf16 fused swiglu, so return True. Off-NPU delegates to the zoo
+    original (its ``_CACHE`` / ``torch.compiler.is_compiling()`` logic is untouched — the
+    NPU branch never reaches it). A sentinel makes re-patching idempotent."""
+    def bf16_capable(gate_up):
+        if _npu_available():
+            return True
+        return original(gate_up)
+    bf16_capable._unsloth_moe_npu_bf16_capable = True
+    return bf16_capable
+
+
+def _patch_one(module, attr, factory, sentinel):
+    """Install one NPU-aware replacement for ``module.<attr>`` (idempotent).
+
+    Keeps a named reference to the original as ``module._unsloth_original_<attr>`` so it is
+    never garbage collected and stays inspectable; the replacement delegates to it off-NPU.
+    Returns True when the attribute exists (whether newly patched or already patched)."""
+    if module is None or not hasattr(module, attr):
+        return False
+    try:
+        current = getattr(module, attr)
+        if not getattr(current, sentinel, False):
+            setattr(module, "_unsloth_original_" + attr, current)
+            setattr(module, attr, factory(current))
+        return True
+    except Exception:
+        return False
+
+
+def patch_moe_routed_npu():
+    """Neutralise the CUDA-only device-capability probes in ``moe_routed`` on the NPU.
+
+    ``moe_routed._bf16_supported`` (and the same ``torch.cuda.get_device_capability`` family
+    ``sub_sm80_devices`` / ``routed_16bit_supported``) hard-call the CUDA capability query,
+    which returns ``None`` on the NPU and raises ``TypeError``. This installs NPU
+    replacements that return the correct NPU semantics (False / frozenset() / True) and
+    *delegate* to the zoo originals off-NPU (CUDA / CPU behaviour unchanged, G5). Idempotent
+    and defensive: off NPU, or when the zoo module / symbols are missing, a silent no-op.
+
+    Returns True when the zoo module was patched.
+    """
+    global _MOE_ROUTED_NPU_PATCHED
+    if not _npu_available():
+        return False
+    try:
+        from unsloth_zoo.temporary_patches import moe_routed as zoo
+    except Exception:
+        return False
+
+    _patch_one(zoo, "_bf16_supported", _make_bf16_supported_npu, "_unsloth_moe_npu_bf16_supported")
+    _patch_one(zoo, "sub_sm80_devices", _make_sub_sm80_devices_npu, "_unsloth_moe_npu_sub_sm80")
+    _patch_one(zoo, "routed_16bit_supported", _make_routed_16bit_supported_npu, "_unsloth_moe_npu_routed_16bit")
+    _MOE_ROUTED_NPU_PATCHED = True
+    return True
+
+
+def patch_moe_fused_swiglu_npu():
+    """Neutralise the CUDA-only bf16 capability probe in ``moe_fused_swiglu`` on the NPU.
+
+    ``moe_fused_swiglu._bf16_capable`` hard-calls ``torch.cuda.get_device_capability(index)[0]``,
+    which is ``None`` on the NPU and raises ``TypeError``. This installs an NPU replacement
+    that returns True (NPU supports bf16 fused swiglu) and delegates to the zoo original
+    off-NPU (its ``_CACHE`` / compiling logic untouched, CUDA / CPU unchanged, G5).
+    Idempotent and defensive: off NPU, or when the symbol is missing, a silent no-op.
+
+    Returns True when the zoo module was patched.
+    """
+    global _MOE_FUSED_SWIGLU_NPU_PATCHED
+    if not _npu_available():
+        return False
+    try:
+        from unsloth_zoo.temporary_patches import moe_fused_swiglu as zoo
+    except Exception:
+        return False
+
+    _patch_one(zoo, "_bf16_capable", _make_bf16_capable_npu, "_unsloth_moe_npu_bf16_capable")
+    _MOE_FUSED_SWIGLU_NPU_PATCHED = True
+    return True
+
+
 def patch_moe_backend_npu():
-    """Make ``select_moe_backend()`` default to ``grouped_mm`` on Ascend NPU hosts.
+    """Make ``select_moe_backend()`` default to ``grouped_mm`` and install the MoE CUDA-only guards on Ascend NPU hosts.
 
     Idempotent and defensive. Off NPU, or when the zoo module / symbols are unavailable,
     this is a silent no-op so ``import unsloth`` and model loading never break. On NPU it:
@@ -149,7 +288,9 @@ def patch_moe_backend_npu():
       3. patches any already-loaded compiled cache copy (``unsloth_cached_moe_utils``,
          which is loaded eagerly during ``import unsloth``),
       4. wraps ``_load_cached_moe_utils_module`` so every future cache load is patched
-         before its eager backend selection.
+         before its eager backend selection,
+      5. installs the routed / fused-swiglu CUDA-only capability guards
+         (``patch_moe_routed_npu()`` + ``patch_moe_fused_swiglu_npu()``), same root cause.
 
     Returns True when the zoo module was patched.
     """
@@ -178,5 +319,15 @@ def patch_moe_backend_npu():
         pass
 
     _wrap_cached_moe_utils_loader(zoo)
+    # Same-root-cause CUDA-only capability probes in the routed / fused-swiglu zoo modules;
+    # each is idempotent and a silent no-op when its symbol is missing.
+    try:
+        patch_moe_routed_npu()
+    except Exception:
+        pass
+    try:
+        patch_moe_fused_swiglu_npu()
+    except Exception:
+        pass
     _MOE_NPU_PATCHED = True
     return patched
