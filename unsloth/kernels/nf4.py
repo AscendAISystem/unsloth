@@ -185,6 +185,17 @@ if Version(triton.__version__) >= Version("3.7.0"):
     _CONFIGS[(7, 5)] = ((None, 512, 8, True, True, 0),)
 # tl.gather on a register table fails to compile on Triton 3.3; older Triton uses the L1 load.
 _HAS_TL_GATHER = Version(triton.__version__) >= Version("3.6.0")
+
+# Ascend NPU (F34): POC-measured best configs (20261214, 910B3, bf16 out, all bit-exact), bucketed
+# by n_bytes. words=True (int32 word loads) and lut_mode 2 (register-table tl.gather) are what the
+# Triton CANN backend compiles; the non-WORDS path (tl.interleave) does not, so dequantize_nf4
+# pre-checks word alignment and only then launches (non-aligned falls back to pure torch).
+_CONFIGS_NPU = (
+    # (max n_bytes, target bytes per program, num_warps, words, evict, lut_mode)
+    (1 << 23, 2048, 4, True, False, 2),  # <= 16M elements (4096x4096): rows=64, register gather
+    (1 << 25, 512, 4, True, False, 2),  # <= 58M elements (4096x14336): rows=16, register gather
+    (None, 2048, 8, True, False, 0),  # larger (e.g. 268M): rows=64, L1 evict_last gather
+)
 # Tests and the sweep script set this to a (target, num_warps, words, evict, lut_mode) tuple.
 _CONFIG_OVERRIDE = None
 
@@ -197,6 +208,13 @@ def _capability(index: int):
 def _config_for(n_bytes: int, half: int, device: torch.device):
     if _CONFIG_OVERRIDE is not None:
         target, num_warps, words, evict, lut_mode = _CONFIG_OVERRIDE
+    elif device.type == "npu":
+        # Ascend NPU has no CUDA capability (_capability would call torch.cuda and fail/return
+        # None), so use the POC-measured table keyed on the weight size (F34).
+        table = _CONFIGS_NPU
+        for limit, target, num_warps, words, evict, lut_mode in table:
+            if limit is None or n_bytes <= limit:
+                break
     else:
         cap = _capability(device.index if device.index is not None else torch.cuda.current_device())
         table = _CONFIGS.get(cap) or _CONFIGS.get(cap[:1]) or _CONFIGS[()]
@@ -257,10 +275,13 @@ def _launch(
         HALF = half,
         BLOCKSIZE2_SHIFT = (blocksize2.bit_length() - 1) if nested else 0,
         NESTED = nested,
-        USE_MUL_RN = _HAS_MUL_RN,
+        # Ascend NPU (F34): the POC matches torch bit-exactly with a plain `*` (no mul_rn handed to
+        # libdevice) and `evict_first` is unverified on the CANN backend, so both are forced off
+        # here per device. _HAS_MUL_RN stays as the process-wide CUDA/ROCm answer (G5).
+        USE_MUL_RN = _HAS_MUL_RN and W.device.type != "npu",
         ROWS = rows,
         WORDS = words,
-        EVICT = "evict_first" if evict else "",
+        EVICT = "evict_first" if (evict and W.device.type != "npu") else "",
         LUT_MODE = lut_mode,
     )
     grid = (-(-n_blocks // rows),)
@@ -390,10 +411,10 @@ class _NF4Solution:
 def dequantize_nf4_solution(device = None):
     """Device solution selector for the NF4 dequantize family.
 
-    Ascend NPU resolves to ``npu_dequantize_nf4`` (a torch/bnb unpack + codebook + block-scale
-    combination; the NVIDIA fused Triton kernel has no Ascend equivalent, so it is a
-    performance-degraded but numerically equivalent path). Every other backend keeps the
-    Triton kernel, so CUDA/ROCm behaviour is unchanged (G5).
+    Ascend NPU resolves to ``npu_dequantize_nf4`` (F34: word-aligned packed bytes run the Triton
+    CANN dequant kernel for 2.8-5.7x speedup; anything else falls back to the pure-torch
+    combination). Every other backend keeps the NVIDIA Triton kernel, so CUDA/ROCm behaviour is
+    unchanged (G5).
     """
     dev_type = DEVICE_TYPE if device is None else torch.device(device).type
     if dev_type == "npu":
@@ -468,8 +489,38 @@ def dequantize_nf4(
     if out is not None and (out.dtype != dtype or out.numel() != math.prod(shape)):
         raise ValueError("Unsloth: dequantize_nf4 out has the wrong dtype or size")
     if W.device.type == "npu":
-        # Ascend NPU (R-04): no fused Triton kernel -> pure-torch dequant combination. The
-        # CUDA/ROCm Triton path above is left untouched (G5).
+        # Ascend NPU (F34): the int32-word Triton dequant kernel runs on the Triton CANN backend
+        # when the packed bytes are word aligned (the non-WORDS tl.interleave path does not compile
+        # there). Any compile/launch error falls back to the pure-torch path so the caller never
+        # sees a failure; non-aligned input goes straight to torch. The CUDA/ROCm branch below is
+        # left untouched (G5).
+        n_elements = math.prod(shape)
+        n_bytes = (n_elements + 1) // 2
+        half = blocksize // 2
+        aligned = (
+            half % 4 == 0
+            and n_bytes % 4 == 0
+            and (W.storage_offset() * W.element_size()) % 4 == 0
+        )
+        if aligned:
+            try:
+                if out is None:
+                    out = torch.empty(shape, dtype = dtype, device = W.device)
+                return _launch(
+                    _nf4_dequant_kernel,
+                    W,
+                    absmax,
+                    code2,
+                    absmax2,
+                    offset,
+                    code,
+                    blocksize,
+                    blocksize2,
+                    out,
+                    fp_fusion = False,
+                )
+            except Exception:
+                pass
         return _dequantize_nf4_torch(
             W, absmax, code2, absmax2, offset, code, blocksize, blocksize2, shape, dtype, out
         )
