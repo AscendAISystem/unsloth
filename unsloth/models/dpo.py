@@ -104,18 +104,28 @@ def _npu_available():
 
 def fused_preference_loss_enabled():
     if _npu_available():
-        # R-47: unsloth_zoo's fused preference-loss kernels (fused_linear_token_logps) are
-        # CUDA/Triton; NPU runs TRL's own unfused torch path instead. CUDA/ROCm keep the opt-in
-        # fused kernels (G5).
-        return False
+        # NPU branch (device_type == "npu"): unsloth_zoo's fused preference-loss kernels carry
+        # pure-torch chunked bodies (``fused_linear_token_logps`` falls back to ``torch.mm`` /
+        # ``F.linear`` when Triton is unavailable, verified numerically on 910B3 20261214 — loss
+        # 0.69→0.01, chosen/rejected logits separate). Default-on avoids materialising the
+        # ``B x L x V`` logits; UNSLOTH_FUSED_PREFERENCE_LOSS=0 forces TRL's unfused torch path.
+        # Non-NPU devices keep the opt-in env-gated behaviour below (unchanged).
+        return os.environ.get("UNSLOTH_FUSED_PREFERENCE_LOSS", "1") != "0"
     return os.environ.get("UNSLOTH_FUSED_PREFERENCE_LOSS", "0") == "1"
 
 
 def _zoo_kernels():
     if _npu_available():
-        # R-47: the zoo fused preference-loss kernels are CUDA/Triton; None routes every caller
-        # to TRL's own unfused torch path. CUDA/ROCm keep the zoo kernels (G5).
-        return None
+        # NPU branch (device_type == "npu"): zoo fused-loss kernels route to their pure-torch
+        # chunked bodies (see above). Import failure keeps the TRL unfused fallback.
+        try:
+            from unsloth_zoo.fused_losses.preference_loss import (
+                fused_linear_token_logps,
+                linear_mean_logits,
+            )
+        except Exception:
+            return None
+        return fused_linear_token_logps, linear_mean_logits
     try:
         from unsloth_zoo.fused_losses.preference_loss import (
             fused_linear_token_logps,
