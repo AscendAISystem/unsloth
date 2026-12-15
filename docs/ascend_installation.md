@@ -33,11 +33,20 @@ Install the CANN toolkit system-wide first, then the Python stack. Order matters
 **CPU torch → torch_npu → Unsloth → (optional) vLLM → triton-ascend**.
 
 ```bash
+# 0) Source the CANN toolkit environment FIRST — a clean shell has none of it, and
+#    `import torch_npu` / `import unsloth` will fail or misbehave without it:
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+#    (driver firmware too, if present) and confirm the CANN libs are on the path:
+#    echo "$LD_LIBRARY_PATH" | tr ':' '\n' | grep -q '/usr/local/Ascend' || echo "CANN not sourced"
+
 # 1) CPU-only torch, then the Ascend backend (PyPI has cp311 aarch64 wheels).
 pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
 pip install torch-npu==2.10.0.post7
 
 # 2) Unsloth itself (editable install from the repository checkout).
+#    `--no-deps` is used so pip does NOT pull the CUDA `triton`/`torch` defaults; that also
+#    means `unsloth_zoo` (a hard runtime import) must be installed explicitly:
+pip install unsloth_zoo==2026.11.12
 pip install -e <path-to-unsloth-repo> --no-deps
 
 # 3) Transformers / triton / triton-ascend (route A version matrix).
@@ -51,7 +60,9 @@ pip install triton-ascend==3.6.0.post2 \
 VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.0 \
   pip install -v --no-binary vllm "vllm==0.30.0" \
   --extra-index-url https://download.pytorch.org/whl/cpu/
-pip install \
+#    `--no-deps` on vllm-ascend: the wheel declares deps on vllm/torch that would otherwise
+#    resolve against PyPI and overwrite the source-built vllm and the torch_npu torch.
+pip install --no-deps \
   --extra-index-url https://download.pytorch.org/whl/cpu/ \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
   "vllm-ascend==0.30.0"
@@ -73,6 +84,21 @@ python -c "import vllm; from vllm.sampling_params import SamplingParams; sp=Samp
 python -c "import vllm_ascend; print('vllm-ascend ok')"
 pip check
 ```
+
+> **⚠️ Known-good transitive pins (20261214 clean-install verification).** A *fresh*
+> resolution of `unsloth_zoo` pulls very new `trl`/`datasets`/`pyarrow` that require
+> NumPy ≥ 2.0, which conflicts with `triton-ascend`'s `numpy<=1.26.4` pin. If
+> `import unsloth` fails with `pyarrow requires NumPy 2.0 or newer` (or a
+> `datasets.features.features.Array2DExtensionType already defined` ArrowKeyError),
+> pin the transitive stack to the validated combo (same as this host's runtime):
+
+```bash
+pip install "numpy==1.26.4" "pyarrow==16.1.0" "trl==0.29.1" "datasets==3.4.1"
+```
+
+> This was verified in an isolated clean venv (route A: torch 2.10.0+cpu / torch_npu
+> 2.10.0.post7 / unsloth_zoo 2026.11.12 / unsloth editable `--no-deps`) — with the
+> CANN env sourced, `import unsloth` succeeds and `torch.npu.is_available()` is True.
 
 ---
 
@@ -127,6 +153,43 @@ The route A matrix applies a **conditional GatedDeltaNet (Qwen3.5) patch** to
 > may fall back or fail. The current `fla_npu` (26.7.0.dev0) lacks `causal_conv1d_fn`;
 > GDN is not required for the validated dense/MoE paths.
 
+### vLLM-Ascend custom ops and `fast_inference`
+
+`fast_inference=True` on Ascend uses the vLLM engine, which needs vLLM-Ascend's custom
+operators registered via the CANN custom-op search path. If they are missing, engine
+start fails with e.g. `aclnnAddRmsNormBias ... tiling function does not exist`.
+
+**Use the bundled env-prep script** (idempotent; sources CANN, registers the vLLM-Ascend
+custom ops, checks the GDN patch, verifies `torch_npu`):
+
+```bash
+source scripts/ascend_env.sh          # or: source scripts/ascend_env.sh --check (report-only)
+```
+
+Then load with `fast_inference=True`. **On the validated route A matrix (torch 2.10.0+cpu
++ torch_npu 2.10.0.post7 + vllm-ascend 0.30.0) you must pass `enforce_eager=True`**:
+
+```python
+from unsloth import FastLanguageModel
+model, tokenizer = FastLanguageModel.from_pretrained(
+    "Qwen/Qwen3-0.6B", fast_inference=True, enforce_eager=True,
+)
+```
+
+> **Why `enforce_eager=True`**: vLLM-Ascend 0.30.0's compilation pass registers an
+> Inductor config key `graph_fusion_manager` that does **not** exist in torch 2.10.0
+> (it lands in torch 2.13+), so the default compiled path crashes with
+> `torch._inductor.config.graph_fusion_manager does not exist`. Eager mode skips that
+> pass and starts the engine normally (engine start ≈30 s, generate works). This is a
+> vllm-ascend × torch version-matrix constraint, not an Unsloth adaptation bug.
+
+The pinned version matrix lives in [`requirements-ascend-routeA.txt`](../requirements-ascend-routeA.txt).
+
+This env is also required by **RL/GRPO rollouts** that colocate a rollout engine and by
+TP inference. If the env is lost after an environment refresh, re-run
+`source scripts/ascend_env.sh` before starting the engine (this is an environment-prep
+item, not a code regression).
+
 ---
 
 ## 7. Known limitations / degradation (user-visible)
@@ -138,8 +201,11 @@ The route A matrix applies a **conditional GatedDeltaNet (Qwen3.5) patch** to
   requires `structlog`); train from library mode.
 - **Speculative decoding has no native NPU path** (zoo MTP head raises
   `NotImplementedError` for llama) → reference fallback + eager generate.
-- **softcap / sparse / MTP** use reference fallbacks; **DPO fused preference loss** is
-  disabled (uses the TRL non-fused path).
+- **softcap / sparse / MTP** use reference fallbacks. **DPO fused preference loss is
+  enabled on NPU by default** (the `unsloth_zoo` fused-loss torch body, numerically
+  correct on 910B3); set `UNSLOTH_FUSED_PREFERENCE_LOSS=0` to fall back to the TRL
+  non-fused path. This also affects ORPO / CPO / DPO-v1 (same switch); only DPO was
+  validated end-to-end — treat ORPO/CPO/DPO-v1 as experimental.
 - **Vision training is fully eager** (`UNSLOTH_COMPILE_DISABLE=1`).
 - **Context-parallel long sequences are slow** (full logits gather per step over HCCL,
   ~30 s/step at 8K seq).

@@ -1,0 +1,49 @@
+# Ascend NPU (Huawei) — route A validated version matrix (fast_inference / vLLM-Ascend capable)
+#
+# Source of truth: this host's validated runtime (reports/phase4_test_results/_shared/pip_freeze.txt,
+# 20261214). A fresh resolution of unsloth_zoo pulls pyarrow/trl/datasets too new for the
+# triton-ascend numpy<=1.26.4 pin — pin the transitives below to the validated combo.
+#
+# Install order matters (see docs/ascend_installation.md):
+#   0) source /usr/local/Ascend/ascend-toolkit/set_env.sh
+#   1) torch==2.10.0+cpu from the PyTorch CPU index, then torch-npu:
+#        pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+#   2) then:  pip install -r requirements-ascend-routeA.txt
+#   3) Unsloth editable:  pip install unsloth_zoo==2026.11.12 && pip install -e . --no-deps
+#
+# fast_inference engine start additionally needs ASCEND_CUSTOM_OPP_PATH registered — run
+# scripts/ascend_env.sh (or the export block in docs/ascend_installation.md §6) before loading.
+
+# --- torch / backend (torch itself comes from the CPU PyTorch index, step 1) ---
+torch-npu==2.10.0.post7
+
+# --- transformers / triton (route A) ---
+transformers==5.14.1
+triton==3.6.0
+triton-ascend==3.6.0.post2
+--extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+
+# --- unsloth runtime deps ---
+unsloth_zoo==2026.11.12
+
+# --- fast_inference / RL rollouts (vLLM + vLLM-Ascend) ---
+# vllm 0.30.0 must be built from source (the PyPI wheel hard-pins torch==2.13.0 and would
+# overwrite torch_npu's torch):
+#   VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.0 \
+#     pip install -v --no-binary vllm "vllm==0.30.0" --extra-index-url https://download.pytorch.org/whl/cpu/
+# vllm-ascend is installed with --no-deps so it cannot re-resolve vllm/torch from PyPI:
+#   pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cpu/ \
+#     --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi "vllm-ascend==0.30.0"
+vllm==0.30.0
+vllm-ascend==0.30.0
+
+# --- transitive pins (fresh resolution otherwise conflicts with numpy<=1.26.4) ---
+numpy==1.26.4
+pyarrow==16.1.0
+trl==0.29.1
+datasets==3.4.1
+accelerate==1.15.0
+peft==0.21.2
+safetensors==0.8.0
+sentencepiece==0.2.3
+tokenizers==0.22.2

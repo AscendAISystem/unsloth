@@ -280,18 +280,31 @@ Unsloth also runs on **Huawei Ascend NPUs** (validated on Ascend 910B3) via a CP
 Quick install (route A):
 ```bash
 # 0) Install the CANN toolkit system-wide first (reference: CANN 9.2.0) — see the guide.
-# 1) CPU-only torch, then the matching torch_npu backend.
+# 1) Source the CANN env, then CPU-only torch + the matching torch_npu backend.
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
 pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
-pip install torch-npu
+pip install torch-npu==2.10.0.post7
 
-# 2) Unsloth from this repository (install.sh detects Ascend and points here).
+# 2) Unsloth from this repository. `--no-deps` avoids pulling CUDA torch/triton, so
+#    install unsloth_zoo (a hard runtime import) explicitly first.
+pip install unsloth_zoo==2026.11.12
 pip install -e . --no-deps
 
-# 3) Optional: vLLM + Ascend backend for RL rollouts / fast inference.
-pip install vllm-ascend
+# 3) Ascend Triton backend (Huawei mirror; see the guide for the index URL).
+pip install triton-ascend==3.6.0.post2 \
+  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
 
-# 4) Ascend Triton backend (Huawei mirror; see the guide for the index URL).
-pip install triton-ascend
+# 4) Optional: vLLM + Ascend backend for RL rollouts / fast inference.
+#    Build vllm from source, then install vllm-ascend with --no-deps so it does not
+#    overwrite torch_npu's torch / the source-built vllm:
+VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.0 \
+  pip install -v --no-binary vllm "vllm==0.30.0" \
+  --extra-index-url https://download.pytorch.org/whl/cpu/
+pip install --no-deps "vllm-ascend==0.30.0" \
+  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+
+# Before running (fast_inference / RL rollouts / TP), prepare the Ascend env:
+source scripts/ascend_env.sh
 ```
 
 ## 📒 Free Notebooks
