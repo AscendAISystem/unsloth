@@ -506,12 +506,39 @@ def install_fsdp2_prepare_hook():
         # cpu_ram_efficient_loading reloads the state dict into meta-sharded parameters, which has no
         # entry for an absmax holder: keep the absmax replicated there.
         shard_absmax = not getattr(plugin, "cpu_ram_efficient_loading", False)
+        # A model loaded through fsdp2_load's sharded loading holds each rank's dim-0 chunks (tagged
+        # _unsloth_fsdp2_preload) with a full-shape expectation: swap them to full-shape meta placeholders
+        # before accelerate's fully_shard (so its padded sharded sizes match a full load), then fill the
+        # FSDP shards from the chunks after the wrap — the same begin_shard / finish_shard native shard_model
+        # uses, now on the accelerate route (Ascend NPU, where native FSDP2 is refused). Off the sharded-load
+        # path (no mesh recorded, no chunks) this is exactly the previous behaviour.
+        from .fsdp2_load import _SHARD_MESH, begin_shard, finish_shard, has_preloaded_shards
+        from .fsdp2_native import FSDP2Config
+
+        mesh = getattr(model, "__dict__", {}).get(_SHARD_MESH)
+        if mesh is None:
+            # get_peft_model wraps the shard-loaded base model: the recorded mesh lives on the base.
+            for module in model.modules():
+                mesh = getattr(module, "__dict__", {}).get(_SHARD_MESH)
+                if mesh is not None:
+                    break
+        pending = None
+        if mesh is not None and has_preloaded_shards(model):
+            try:
+                pending, _ = begin_shard(model, mesh, FSDP2Config())
+            except Exception:
+                pending = None  # never break a full-load / non-shard-load wrap
         # uint8 storage first: float-packed 4-bit weights would count as frozen 16-bit weights.
         with fsdp2_qlora_wrap(model, original, shard_absmax = shard_absmax) as qlora:
             fill_fsdp2_mixed_precision(accelerator)
             unify_trainable_dtypes(accelerator, model)
             unify_frozen_dtypes(accelerator, model)
             model = original(accelerator, model, *args, **kwargs)
+        if pending is not None:
+            try:
+                finish_shard(model, pending)
+            except Exception:
+                pass  # best-effort: the wrap already succeeded; a leftover chunk is a full-size param
         if qlora is not None:
             note = "" if qlora["patched"] else f" FSDPParam was not patched: {qlora['reason']}."
             if qlora.get("reverted"):

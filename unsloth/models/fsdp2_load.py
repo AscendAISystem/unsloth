@@ -32,6 +32,7 @@ __all__ = [
 _PRELOAD = "_unsloth_fsdp2_preload"
 _GUARD = "_unsloth_fsdp2_load_guard"
 _STATS = "_unsloth_fsdp2_load_stats"
+_SHARD_MESH = "_unsloth_fsdp2_shard_mesh"
 _ACTIVE = [0]
 
 _QUANTIZED_HINT = (
@@ -57,6 +58,31 @@ def _chunk_rows(rows, world, rank):
     size = math.ceil(rows / world) if rows else 0
     start = min(rank * size, rows)
     return start, min(start + size, rows)
+
+
+def _npu_available():
+    """Ascend NPU usable in this process (torch_npu imported and torch.npu present). False off NPU, so
+    every NPU branch here is a no-op on CUDA / ROCm / CPU hosts (G5)."""
+    npu = getattr(torch, "npu", None)
+    try:
+        return bool(npu is not None and npu.is_available())
+    except Exception:
+        return False
+
+
+def _npu_fsdp2_route_requested():
+    """NPU: native FSDP2 is refused (CUDA/ROCm/CPU only), so sharded loading applies on the accelerate
+    FSDP2 route instead. True when a v2 (FSDP2) sharding run is requested over more than one rank; False
+    off NPU or for a CPU launch. Read from the launcher env only, so every rank agrees."""
+    if not _npu_available():
+        return False
+    try:
+        from ..fsdp2_launch import fsdp_version_from_env, _env_value, _env_world_size
+        if _env_value("ACCELERATE_USE_CPU") in ("1", "true", "yes", "on"):
+            return False
+        return fsdp_version_from_env() == 2 and _env_world_size() > 1
+    except Exception:
+        return False
 
 
 _DORA_REFUSAL = (
@@ -210,6 +236,7 @@ def _materialize(model, name, kwargs, mesh, plan, device):
         "read_bytes_sliced": reader.slice_bytes,
     }
     model.__dict__[_STATS] = stats
+    model.__dict__[_SHARD_MESH] = mesh
     if owners and world > 1:
         _guard_dora_init()
     if experts:
@@ -523,6 +550,7 @@ def _load_quantizing(original, cls, name, args, kwargs, mesh, state):
         "sharded_tensors": len(live),
         **counts,
     }
+    model.__dict__[_SHARD_MESH] = mesh
     if live and world > 1:
         _guard_dora_init()
     state["models"].append(model)
@@ -535,14 +563,20 @@ def _default_load_mesh():
     if not (dist.is_available() and dist.is_initialized()):
         from .fsdp2_native import _ensure_process_group, _local_cuda_index
 
-        index = _local_cuda_index() if torch.cuda.is_available() else None
-        if torch.cuda.is_available() and index is None:
-            index = torch.cuda.current_device()
-        device = torch.device("cuda", index) if index is not None else torch.device("cpu")
-        _ensure_process_group(device, None, None)  # sets this rank's CUDA device first
+        if _npu_available():
+            device = torch.device("npu", torch.npu.current_device())
+        else:
+            index = _local_cuda_index() if torch.cuda.is_available() else None
+            if torch.cuda.is_available() and index is None:
+                index = torch.cuda.current_device()
+            device = torch.device("cuda", index) if index is not None else torch.device("cpu")
+        _ensure_process_group(device, None, None)  # sets this rank's device first
     from torch.distributed.device_mesh import init_device_mesh
 
-    device_type = "cuda" if torch.cuda.is_available() else "cpu"
+    if _npu_available():
+        device_type = "npu"
+    else:
+        device_type = "cuda" if torch.cuda.is_available() else "cpu"
     return init_device_mesh(device_type, (dist.get_world_size(),))
 
 
@@ -569,7 +603,9 @@ def load_fsdp2_sharded(
 
 
 def fsdp2_sharded_load_requested():
-    """UNSLOTH_FSDP2_SHARDED_LOAD=1 with native FSDP2 requested (UNSLOTH_FSDP2=1 under WORLD_SIZE > 1)."""
+    """UNSLOTH_FSDP2_SHARDED_LOAD=1 with FSDP2 requested: native FSDP2 (UNSLOTH_FSDP2=1 under WORLD_SIZE > 1)
+    on CUDA / ROCm / CPU, or the accelerate FSDP2 route it falls back to on Ascend NPU (native is refused
+    there)."""
     if os.environ.get("UNSLOTH_FSDP2_SHARDED_LOAD", "0").strip().lower() not in (
         "1",
         "true",
@@ -577,6 +613,8 @@ def fsdp2_sharded_load_requested():
         "on",
     ):
         return False
+    if _npu_available():
+        return _npu_fsdp2_route_requested()
     try:
         from .fsdp2_native import native_fsdp2_requested
         return bool(native_fsdp2_requested())
@@ -585,8 +623,9 @@ def fsdp2_sharded_load_requested():
 
 
 def _auto_sharded_load():
-    """Native FSDP2 outside the tensor / pipeline parallel environment (which loads itself), with
-    UNSLOTH_FSDP2_SHARDED_LOAD unset: sharded loading for a checkpoint larger than the GPU only."""
+    """Native FSDP2 (CUDA / ROCm / CPU) or the accelerate FSDP2 route (NPU) outside the tensor / pipeline
+    parallel environment (which loads itself), with UNSLOTH_FSDP2_SHARDED_LOAD unset: sharded loading for a
+    checkpoint larger than the GPU only."""
     if os.environ.get("UNSLOTH_FSDP2_SHARDED_LOAD", "").strip().lower() in (
         "0",
         "false",
@@ -595,8 +634,10 @@ def _auto_sharded_load():
     ):
         return False
     try:
-        from .fsdp2_native import native_fsdp2_requested
         from .tp_env import env_layout
+        if _npu_available():
+            return _npu_fsdp2_route_requested() and env_layout() is None
+        from .fsdp2_native import native_fsdp2_requested
         return bool(native_fsdp2_requested()) and env_layout() is None
     except Exception:
         return False

@@ -6111,14 +6111,20 @@ def _whole_load_exceeds_device(
     exceed 90% of the free memory of some rank's GPU (a whole load there would not fit)."""
     import os
 
-    if device.type != "cuda":
+    if device.type == "npu":
+        try:
+            free = torch.npu.mem_get_info(device)[0]
+        except Exception:
+            return False
+    elif device.type == "cuda":
+        free = torch.cuda.mem_get_info(device)[0]
+    else:
         return False
     if nbytes is None:
         try:
             nbytes = sum(os.path.getsize(p) for p in set(_checkpoint_index(name, kwargs).values()))
         except Exception:
             nbytes = 0
-    free = torch.cuda.mem_get_info(device)[0]
     flag = torch.tensor([int(nbytes > 0.9 * free)], device = device)
     import torch.distributed as dist
 
@@ -6358,7 +6364,11 @@ def _world_mesh():
         raise RuntimeError(
             "Unsloth: sharded loading needs an initialized process group (torchrun) or a mesh."
         )
-    device_type = "cuda" if torch.cuda.is_available() else "cpu"
+    npu = getattr(torch, "npu", None)
+    if npu is not None and getattr(npu, "is_available", lambda: False)():
+        device_type = "npu"
+    else:
+        device_type = "cuda" if torch.cuda.is_available() else "cpu"
     return init_device_mesh(device_type, (dist.get_world_size(),), mesh_dim_names = ("tp",))
 
 
