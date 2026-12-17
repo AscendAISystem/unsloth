@@ -141,6 +141,32 @@ on dual CUDA+NPU machines (to avoid corrupting the CUDA path).
 | `UNSLOTH_BNB_SHIM` | `0` | bnb_shim: use unsloth's own NF4 kernel instead of bitsandbytes on NPU (auto-enabled when bitsandbytes is unavailable). |
 | `UNSLOTH_DISABLE_STATISTICS` | `0` | Disable statistics downloads (recommended `1` for tests/benchmarks). |
 
+### Multi-card parallel launch
+
+`ASCEND_RT_VISIBLE_DEVICES` selects the cards and `UNSLOTH_PARALLEL` declares the parallel
+layout; launch with `torchrun --nproc-per-node <N>` where `N` matches the visible card
+count. Common forms (examples use cards `0,1` and an 8-card set):
+
+```bash
+# Tensor parallel (TP) — 2 cards
+UNSLOTH_PARALLEL="tp=2" ASCEND_RT_VISIBLE_DEVICES=0,1 \
+  torchrun --nproc-per-node 2 train.py
+
+# 3D parallel (TP x PP x DP) — 8 cards
+UNSLOTH_PARALLEL="tp=2,pp=2,dp=2" ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  torchrun --nproc-per-node 8 train.py
+
+# FSDP2 sharding — 2 cards
+UNSLOTH_PARALLEL="fsdp=2" ASCEND_RT_VISIBLE_DEVICES=0,1 \
+  torchrun --nproc-per-node 2 train.py
+```
+
+Card selection goes through `ASCEND_RT_VISIBLE_DEVICES` (see §5), and the HCCL
+communication ports are adjustable with `HCCL_IF_BASE_PORT` / `HCCL_NPU_SOCKET_PORT_RANGE`
+(§5) for multi-host or port-conflict setups. Before a `fast_inference`, RL-rollout (vLLM
+engine) or TP inference run, `source scripts/ascend_env.sh` first (vLLM-Ascend custom-op
+registration and GDN patch — see §6).
+
 ---
 
 ## 6. vLLM-Ascend and the GDN patch
@@ -194,13 +220,25 @@ item, not a code regression).
 
 ## 7. Known limitations / degradation (user-visible)
 
-- **Studio (web UI) is not available on NPU** — `install.sh` installs CUDA-only
-  llama-server and `unsloth studio --api-only` fails. Serve via library-mode FastAPI
-  (OpenAI-compatible endpoints) instead.
-- **The official CLI (`unsloth train`) does not run on NPU yet** (its import chain
-  requires `structlog`); train from library mode.
-- **Speculative decoding has no native NPU path** (zoo MTP head raises
-  `NotImplementedError` for llama) → reference fallback + eager generate.
+- **Studio web/API server works on NPU** — the official `unsloth studio run --api-only`
+  was validated end-to-end on 910B3 (`/v1/chat/completions` returned valid text, HTTP 200).
+  Two prerequisites: satisfy the "not set up" gate by creating its venv
+  (`python3 -m venv --system-site-packages ${UNSLOTH_STUDIO_HOME:-$HOME/.unsloth}/unsloth_studio`,
+  which reuses the already-installed deps), and `pip install diceware` (used to bootstrap
+  the admin password). Serve with `--max-seq-length 8192` and send `enable_tools: false` in
+  the request body: the default server-side tools schema inflates the prompt
+  (~37 → ~2150 tokens) and overflows the default 2048 context (HTTP 400). Note that
+  `install.sh` itself is still CUDA/ROCm-only — on an NPU host it detects `/dev/davinci*`
+  and prints a pointer to this guide.
+- **The official CLI (`unsloth train`) works on NPU** — validated end-to-end on 910B3
+  (a 2-step LoRA run completed with exit 0 and the adapter written to disk). It needs
+  `structlog` on its import chain; its output directory must live under
+  `$HOME/.unsloth/studio/outputs` (storage-root constraint — other paths are rejected);
+  and pass `--no-load-in-4bit` (no bitsandbytes on NPU — bf16 is the default semantics).
+- **Native MTP works on NPU for the `qwen3_5` family** (`Qwen35MTPHead` draft/verify/accept
+  validated end-to-end, acceptance_rate ≈ 0.27); other families still use the reference
+  fallback. The native vLLM GDN speculative end-to-end path is not wired up yet
+  (vllm-ascend × vllm version mismatch).
 - **softcap / sparse / MTP** use reference fallbacks. **DPO fused preference loss is
   enabled on NPU by default** (the `unsloth_zoo` fused-loss torch body, numerically
   correct on 910B3); set `UNSLOTH_FUSED_PREFERENCE_LOSS=0` to fall back to the TRL
