@@ -15,10 +15,10 @@ It is separate from AMD's Ryzen AI NPU support — see the README section "Ascen
 
 | Item | Requirement (route A, validated) |
 |------|----------------------------------|
-| OS | Linux `aarch64` (tested on kernel 3.11.15; any Linux ≥ 3.9,<3.15 works) |
+| OS | Linux `aarch64` (tested on kernel 5.10.0) |
 | Hardware | Ascend 910B3 × N (64 GB HBM per card; 8 cards validated) |
 | CANN toolkit | 9.2.0 at `/usr/local/Ascend` (driver + firmware installed; `npu-smi` reports the cards) |
-| Python | 3.11.x (cp311 `aarch64` wheels are complete) |
+| Python | 3.11.x (tested on 3.11.15; any Python ≥ 3.9,<3.15 works — cp311 `aarch64` wheels are complete) |
 | PyTorch | `2.10.0+cpu` (CPU build, **not** CUDA) |
 | torch_npu | `2.10.0.post7` |
 | Transformers | `5.14.1` |
@@ -120,9 +120,11 @@ on dual CUDA+NPU machines (to avoid corrupting the CUDA path).
 1. **`load_in_4bit` defaults to `False` on NPU.** On CUDA the QLoRA default is `True`;
    on NPU it defaults to bf16 so that NF4 is not silently applied. Pass
    `load_in_4bit=True` explicitly to opt in to 4-bit (uses the unsloth NF4 kernel shim).
-2. **NF4 4-bit performance is degraded.** NF4 dequantization runs as pure-torch
-   composition (no Triton/GEMM fusion): roughly 37 s/token for 8B inference and
-   ~75 s/step for training — a known degradation tier.
+2. **NF4 4-bit inference is accelerated; training is still degraded.** On NPU the NF4
+   inference dequantization uses a Triton dequant kernel (F34): ~11.8 s/token for 8B
+   generation (vs the pure-torch baseline of ~37.3 s/token, ≈3.15×). NF4 QLoRA
+   training still runs the bnb_shim pure-torch dequant path (no Triton/GEMM fusion),
+   ~75 s/step for 8B — a known degradation tier.
 3. **Precision is not yet GPU-baseline verified.** Several replacement points are marked
    "unknown to verify"; no "no accuracy loss" claim is made.
 
