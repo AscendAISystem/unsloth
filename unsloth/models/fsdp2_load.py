@@ -61,11 +61,16 @@ def _chunk_rows(rows, world, rank):
 
 
 def _npu_available():
-    """Ascend NPU usable in this process — the shared `device_type.npu_is_available()` probe, so every
-    NPU branch here agrees with the rest of the library and is a no-op off NPU (G5)."""
-    from ..device_type import npu_is_available
+    """Ascend NPU is the run's selected device — `device_type.get_device_type()`, the same probe
+    `fsdp2._npu_shard_consumption()` and `tp_native._mesh_device_type()` gate on, so the sharded-load
+    route and the shard-consumption path always agree on a dual CUDA+NPU host (the raw `torch.npu`
+    probe would select CUDA there but still load NPU chunks no one consumes). A no-op off NPU (G5)."""
+    from ..device_type import get_device_type
 
-    return npu_is_available()
+    try:
+        return get_device_type() == "npu"
+    except Exception:
+        return False
 
 
 def _npu_fsdp2_route_requested():

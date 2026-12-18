@@ -24,7 +24,7 @@ import weakref
 
 import torch
 
-from ..device_type import npu_is_available
+from ..device_type import get_device_type
 
 
 # Test override: True/False force graphs on/off; None follows the env var and RL/Studio scopes.
@@ -117,23 +117,28 @@ def enabled():
 
 
 def _is_npu_available():
-    """True on an Ascend NPU host (torch_npu usable). Converged to
-    ``device_type.npu_is_available()`` (C06) — same semantics, one shared probe."""
-    return npu_is_available()
+    """True when Ascend is the run's selected device (`device_type.get_device_type()`), not a raw
+    `torch.npu` probe: a dual CUDA+NPU host whose run selected CUDA must keep its CUDA graph path
+    (G5) instead of disabling it on the raw NPU probe. Falls back False when the probe raises."""
+    try:
+        return get_device_type() == "npu"
+    except Exception:
+        return False
 
 
 def _new_graph():
     """A CUDA graph on CUDA, an NPU graph on Ascend (A08). Under transfer_to_npu
     torch.cuda.CUDAGraph already resolves to NPUGraph; the explicit branch below keeps the NPU
     choice even with the overlay off (G5: the CUDA CUDAGraph path is the fallback and stays)."""
-    npu = getattr(torch, "npu", None)
-    if npu is not None:
-        try:
-            graphs = getattr(npu, "graphs", None)
-            if npu.is_available() and graphs is not None and hasattr(graphs, "NPUGraph"):
-                return graphs.NPUGraph()
-        except Exception:
-            pass
+    if _is_npu_available():
+        npu = getattr(torch, "npu", None)
+        if npu is not None:
+            try:
+                graphs = getattr(npu, "graphs", None)
+                if npu.is_available() and graphs is not None and hasattr(graphs, "NPUGraph"):
+                    return graphs.NPUGraph()
+            except Exception:
+                pass
     return torch.cuda.CUDAGraph()
 
 

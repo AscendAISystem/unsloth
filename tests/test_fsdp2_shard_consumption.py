@@ -216,3 +216,67 @@ def test_sharded_load_mesh_falls_back_to_the_raw_probes(monkeypatch):
     assert tp_native._mesh_device_type() == "cuda"
     monkeypatch.setattr(torch, "cuda", types.SimpleNamespace(is_available = lambda: False))
     assert tp_native._mesh_device_type() == "cpu"
+
+
+def test_sharded_load_npu_probe_follows_the_selected_device(monkeypatch):
+    """`fsdp2_load._npu_available` must match `fsdp2._npu_shard_consumption` (both `get_device_type`),
+    not a raw `torch.npu` probe: on a dual CUDA+NPU host whose run selected CUDA it must be False, so a
+    sharded load is never requested for chunks no shard-consumption path would consume (the raw-probe bug)."""
+    import unsloth.device_type as device_type
+
+    monkeypatch.setattr(device_type, "get_device_type", lambda: "npu")
+    assert load._npu_available() is True
+    monkeypatch.setattr(device_type, "get_device_type", lambda: "cuda")
+    monkeypatch.setattr(torch, "npu", types.SimpleNamespace(is_available = lambda: True))
+    assert load._npu_available() is False  # raw npu probe would have said True
+    monkeypatch.setattr(device_type, "get_device_type", lambda: "hip")
+    assert load._npu_available() is False
+
+
+def test_sharded_load_npu_probe_defaults_off_when_the_device_probe_raises(monkeypatch):
+    import unsloth.device_type as device_type
+
+    def boom():
+        raise RuntimeError("no accelerator")
+
+    monkeypatch.setattr(device_type, "get_device_type", boom)
+    monkeypatch.setattr(torch, "npu", types.SimpleNamespace(is_available = lambda: True))
+    assert load._npu_available() is False
+
+
+def test_decode_graphs_npu_probe_follows_the_selected_device(monkeypatch):
+    """`_decode_graphs._is_npu_available` must follow `get_device_type` (not a raw `torch.npu` probe), so
+    a dual CUDA+NPU host whose run selected CUDA keeps its CUDA-graph path (G5)."""
+    dg = pytest.importorskip("unsloth.models._decode_graphs")
+
+    monkeypatch.setattr(dg, "get_device_type", lambda: "npu")
+    assert dg._is_npu_available() is True
+    monkeypatch.setattr(dg, "get_device_type", lambda: "cuda")
+    monkeypatch.setattr(torch, "npu", types.SimpleNamespace(is_available = lambda: True))
+    assert dg._is_npu_available() is False
+    monkeypatch.setattr(dg, "get_device_type", lambda: "hip")
+    assert dg._is_npu_available() is False
+
+
+def test_decode_graphs_new_graph_keeps_cuda_on_a_dual_cuda_npu_host(monkeypatch):
+    """`_new_graph` must pick NPUGraph only when Ascend is the selected device; a dual host whose run
+    selected CUDA gets `torch.cuda.CUDAGraph` (the raw `torch.npu` probe used to force NPUGraph)."""
+    dg = pytest.importorskip("unsloth.models._decode_graphs")
+
+    class _CUDAGraph:
+        pass
+
+    class _NPUGraph:
+        pass
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _CUDAGraph)
+    monkeypatch.setattr(torch, "npu", types.SimpleNamespace(
+        is_available = lambda: True,
+        graphs = types.SimpleNamespace(NPUGraph = _NPUGraph),
+    ))
+
+    monkeypatch.setattr(dg, "get_device_type", lambda: "cuda")
+    assert isinstance(dg._new_graph(), _CUDAGraph)
+
+    monkeypatch.setattr(dg, "get_device_type", lambda: "npu")
+    assert isinstance(dg._new_graph(), _NPUGraph)
