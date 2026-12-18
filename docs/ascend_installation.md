@@ -32,6 +32,13 @@ It is separate from AMD's Ryzen AI NPU support — see the README section "Ascen
 Install the CANN toolkit system-wide first, then the Python stack. Order matters:
 **CPU torch → torch_npu → Unsloth → transformers / triton / triton-ascend → (optional) vLLM + vLLM-Ascend**.
 
+`requirements-ascend-routeA.txt` (repo root) is the single validated version matrix. It already
+pins `torch-npu` / `transformers` / `triton` / `triton-ascend` / `unsloth_zoo`, the transitive
+stack (`numpy` / `pyarrow` / `trl` / `datasets` / …), **and** the runtime extras that
+`pip install -e . --no-deps` skips for the CLI/Studio entry points
+(`structlog` / `json5` / `nest-asyncio` / `typer<0.29` / `pydantic`). Install it with `-r` —
+do not hand-pick a subset, or `unsloth_cli train` / `studio` will fail on missing imports.
+
 ```bash
 # 0) Source the CANN toolkit environment FIRST — a clean shell has none of it, and
 #    `import torch_npu` / `import unsloth` will fail or misbehave without it:
@@ -39,34 +46,37 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 #    (driver firmware too, if present) and confirm the CANN libs are on the path:
 #    echo "$LD_LIBRARY_PATH" | tr ':' '\n' | grep -q '/usr/local/Ascend' || echo "CANN not sourced"
 
-# 1) CPU-only torch, then the Ascend backend (PyPI has cp311 aarch64 wheels).
+# 1) CPU-only torch first (PyPI has cp311 aarch64 wheels). torch-npu comes from the
+#    requirements file in step 3, pinned alongside the rest of the matrix.
 pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
-pip install torch-npu==2.10.0.post7
 
-# 2) Unsloth itself (editable install from the repository checkout).
-#    `--no-deps` is used so pip does NOT pull the CUDA `triton`/`torch` defaults; that also
-#    means `unsloth_zoo` (a hard runtime import) must be installed explicitly:
-pip install unsloth_zoo==2026.11.12
+# 2) Transformers / triton / triton-ascend + torch-npu + unsloth_zoo + runtime extras +
+#    the validated transitive pins — all from the version matrix. This is the exact step
+#    the clean-install verification (reports/适配review/clean_install_verify_v2) ran:
+pip install -r <path-to-unsloth-repo>/requirements-ascend-routeA.txt
+
+# 3) Unsloth itself (editable, from the repository checkout). `--no-deps` so pip does NOT
+#    re-resolve the CUDA triton/torch defaults; step 2 already provided everything it needs
+#    (including unsloth_zoo and the CLI/Studio runtime extras):
 pip install -e <path-to-unsloth-repo> --no-deps
 
-# 3) Transformers / triton / triton-ascend (route A version matrix).
-pip install transformers==5.14.1 triton==3.6.0
-pip install triton-ascend==3.6.0.post2 \
-  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi   # default index lacks this version
-
-# 4) Optional: vLLM + vLLM-Ascend (RL rollouts / vLLM integration).
-#    The vllm 0.30.0 PyPI wheel hard-pins torch==2.13.0 (which would overwrite torch_npu),
-#    so it must be built from source:
+# 4) Optional: vLLM + vLLM-Ascend (RL rollouts / vLLM integration). NOT installed by the
+#    requirements file on purpose (a plain `vllm==0.30.0` would resolve the PyPI wheel, which
+#    hard-pins torch==2.13.0 and overwrites torch_npu's torch). Build from source + --no-deps:
 VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.0 \
   pip install -v --no-binary vllm "vllm==0.30.0" \
   --extra-index-url https://download.pytorch.org/whl/cpu/
-#    `--no-deps` on vllm-ascend: the wheel declares deps on vllm/torch that would otherwise
-#    resolve against PyPI and overwrite the source-built vllm and the torch_npu torch.
 pip install --no-deps \
   --extra-index-url https://download.pytorch.org/whl/cpu/ \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
   "vllm-ascend==0.30.0"
 ```
+
+> **Where to run this from (cwd namespace-shadowing caveat).** Run the commands from a
+> directory that does **not** contain an `unsloth/` checkout or a `triton/` source tree —
+> e.g. `cd /tmp` — so Python does not shadow the installed packages with the in-repo
+> directories (the clean-install verification ran under `/tmp/opencode`). The editable
+> `pip install -e <path>` in step 3 still points at the checkout explicitly.
 
 > **Note on `install.sh`**: the bundled `install.sh` installer is CUDA/ROCm-only. On an
 > Ascend host it detects the NPU (`/dev/davinci*`) and prints a pointer to this guide
@@ -80,25 +90,36 @@ stable combination (see §8).
 ```bash
 python -c "import torch, torch_npu; assert torch.__version__.startswith('2.10'); assert torch_npu.__version__=='2.10.0.post7'; assert torch.npu.is_available()"
 python -c "import unsloth; from unsloth import FastLanguageModel; print('unsloth import ok')"
+python -c "import unsloth_cli, structlog, json5, nest_asyncio, typer, pydantic; print('cli/studio runtime extras ok')"
 python -c "import vllm; from vllm.sampling_params import SamplingParams; sp=SamplingParams(temperature=0.7,top_p=0.9); assert sp.temperature==0.7"
 python -c "import vllm_ascend; print('vllm-ascend ok')"
 pip check
 ```
+
+> `pip check` on an Ascend host reports CANN system wheels (installed into site-packages via
+> `PYTHONPATH` rather than pip, e.g. `cannsim` / `auto_tune`) as "missing distributions".
+> Those are expected and harmless; the venv-internal stack (torch / torch-npu / unsloth /
+> transformers / triton / accelerate / peft / …) must resolve clean. See
+> `reports/适配review/clean_install_verify_v2/venv4/04_checks.log` for the raw output of the
+> validated clean install.
 
 > **⚠️ Known-good transitive pins (20261214 clean-install verification).** A *fresh*
 > resolution of `unsloth_zoo` pulls very new `trl`/`datasets`/`pyarrow` that require
 > NumPy ≥ 2.0, which conflicts with `triton-ascend`'s `numpy<=1.26.4` pin. If
 > `import unsloth` fails with `pyarrow requires NumPy 2.0 or newer` (or a
 > `datasets.features.features.Array2DExtensionType already defined` ArrowKeyError),
-> pin the transitive stack to the validated combo (same as this host's runtime):
+> pin the transitive stack to the validated combo (same as this host's runtime, and
+> already covered by `pip install -r requirements-ascend-routeA.txt`):
 
 ```bash
-pip install "numpy==1.26.4" "pyarrow==16.1.0" "trl==0.29.1" "datasets==3.4.1"
+pip install "numpy==1.26.4" "pyarrow==16.1.0" "trl==0.29.1" "datasets==3.4.1" "accelerate==1.15.0" "peft==0.21.2"
 ```
 
-> This was verified in an isolated clean venv (route A: torch 2.10.0+cpu / torch_npu
-> 2.10.0.post7 / unsloth_zoo 2026.11.12 / unsloth editable `--no-deps`) — with the
-> CANN env sourced, `import unsloth` succeeds and `torch.npu.is_available()` is True.
+> This was verified in an isolated clean venv (`venv4`, `include-system-site-packages=false`,
+> route A: `pip install -r requirements-ascend-routeA.txt` → editable `--no-deps`) — with the
+> CANN env sourced, `import unsloth` succeeds, `torch.npu.is_available()` is True, and
+> `unsloth_cli train --help` exits 0. Full commands/logs/`pip freeze`/`pip check` are archived
+> in `reports/适配review/clean_install_verify_v2/venv4/`.
 
 ---
 

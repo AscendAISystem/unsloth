@@ -280,25 +280,18 @@ Unsloth also runs on **Huawei Ascend NPUs** (validated on Ascend 910B3) via a CP
 Quick install (route A):
 ```bash
 # 0) Install the CANN toolkit system-wide first (reference: CANN 9.2.0) — see the guide.
-# 1) Source the CANN env, then CPU-only torch + the matching torch_npu backend.
+# 1) Source the CANN env, then CPU-only torch (torch_npu comes from the version matrix).
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
-pip install torch-npu==2.10.0.post7
 
-# 2) Unsloth from this repository. `--no-deps` avoids pulling CUDA torch/triton, so
-#    install unsloth_zoo (a hard runtime import) explicitly first.
-pip install unsloth_zoo==2026.11.12
+# 2) The rest of the validated route A matrix in one step: torch-npu + transformers +
+#    triton/triton-ascend + unsloth_zoo + the CLI/Studio runtime extras (structlog /
+#    json5 / nest-asyncio / typer<0.29 / pydantic) + the pinned transitive stack.
+#    Run this from a directory with no `unsloth/` checkout (cwd namespace shadowing), e.g. cd /tmp.
+pip install -r requirements-ascend-routeA.txt
+
+# 3) Unsloth editable, --no-deps so pip does not re-resolve CUDA torch/triton:
 pip install -e . --no-deps
-
-# 3) Transformers / Triton / Ascend Triton backend (route A version matrix;
-#    the Huawei mirror has the triton-ascend wheel).
-pip install transformers==5.14.1 triton==3.6.0
-pip install triton-ascend==3.6.0.post2 \
-  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
-#    (A fresh resolution of unsloth_zoo pulls too-new trl/datasets/pyarrow that require
-#    NumPy >= 2.0, conflicting with triton-ascend's numpy<=1.26.4 pin. If `import unsloth`
-#    fails on that, pin the transitive stack — the validated pins live in
-#    requirements-ascend-routeA.txt and are explained in docs/ascend_installation.md §2.)
 
 # 4) Optional: vLLM + Ascend backend for RL rollouts / fast inference.
 #    Build vllm from source, then install vllm-ascend with --no-deps so it does not
