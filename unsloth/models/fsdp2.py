@@ -486,6 +486,67 @@ def after_fsdp2_wrap(accelerator, model):
         )
 
 
+def _npu_shard_consumption():
+    """Consuming FSDP2 sharded-load chunks on accelerate's wrap is an Ascend NPU path (native FSDP2
+    handles it on CUDA / ROCm / CPU). Gate on the run's selected device, not a raw `torch.npu` probe, so
+    a dual CUDA+NPU host keeps its native CUDA route (the `_gpu_init` dual-host guard)."""
+    try:
+        from ..device_type import get_device_type
+
+        return get_device_type() == "npu"
+    except Exception:
+        return False
+
+
+def _pending_chunks_outside_units(model, pending):
+    """The still-pending chunks whose module is not managed by any FSDP2 unit — accelerate's wrap left
+    them replicated. They are all-gathered whole first (native `shard_model` does the same). Any chunk
+    that *does* belong to an FSDP2 unit is excluded, so a `finish_shard` failure on one is never mistaken
+    for a replicated leftover and silently copied whole (the old `except: pass`)."""
+    from .fsdp2_native import _fsdp_module_class
+
+    FSDPModule = _fsdp_module_class()
+    managed = set()
+    for module in model.modules():
+        if not isinstance(module, FSDPModule):
+            continue
+        state = module._get_fsdp_state()
+        group = getattr(state, "_fsdp_param_group", None)
+        for fsdp_param in getattr(group, "fsdp_params", None) or ():
+            info = fsdp_param._module_info
+            managed.add((id(info.module), info.param_name))
+            # finish_shard also consumes a chunk through its shared modules: keep them managed too.
+            for shared, shared_name in zip(
+                getattr(info, "shared_modules", ()) or (),
+                getattr(info, "shared_param_names", ()) or (),
+            ):
+                managed.add((id(shared), shared_name))
+    replicated = set()
+    for module in model.modules():
+        for name, p in module._parameters.items():
+            key = (id(module), name)
+            if (
+                key in pending
+                and key not in managed
+                and getattr(p, "_unsloth_fsdp2_pending", False)
+            ):
+                replicated.add(p)
+    return replicated
+
+
+def _finish_shard(model, mesh, pending):
+    """Hand each pending chunk to its FSDP2 shard. Chunks accelerate's wrap left replicated (outside
+    every FSDP2 unit) are all-gathered whole first, as native `shard_model` does; the remaining
+    `finish_shard` failure (shape / dtype / OOM on an in-unit chunk) then raises instead of being
+    mistaken for a leftover and silently replicated."""
+    from .fsdp2_load import finish_shard, gather_replicated
+
+    replicated = _pending_chunks_outside_units(model, pending)
+    if replicated:
+        gather_replicated(model, pending, replicated, mesh)
+    finish_shard(model, pending)
+
+
 def install_fsdp2_prepare_hook():
     """Wrap accelerate's `fsdp2_prepare_model` (looked up by `Accelerator._prepare_fsdp2`)."""
     try:
@@ -512,7 +573,7 @@ def install_fsdp2_prepare_hook():
         # FSDP shards from the chunks after the wrap — the same begin_shard / finish_shard native shard_model
         # uses, now on the accelerate route (Ascend NPU, where native FSDP2 is refused). Off the sharded-load
         # path (no mesh recorded, no chunks) this is exactly the previous behaviour.
-        from .fsdp2_load import _SHARD_MESH, begin_shard, finish_shard, has_preloaded_shards
+        from .fsdp2_load import _SHARD_MESH, begin_shard, has_preloaded_shards
         from .fsdp2_native import FSDP2Config
 
         mesh = getattr(model, "__dict__", {}).get(_SHARD_MESH)
@@ -523,11 +584,11 @@ def install_fsdp2_prepare_hook():
                 if mesh is not None:
                     break
         pending = None
-        if mesh is not None and has_preloaded_shards(model):
-            try:
-                pending, _ = begin_shard(model, mesh, FSDP2Config())
-            except Exception:
-                pending = None  # never break a full-load / non-shard-load wrap
+        if _npu_shard_consumption() and mesh is not None and has_preloaded_shards(model):
+            # begin_shard validates (mesh dims / placement fn / offload / rank agreement / LoRA init)
+            # before it touches the model, so a failure here leaves it exactly as loaded — surface it
+            # rather than wrapping a full-shape chunk accelerate would silently mis-shard.
+            pending, _ = begin_shard(model, mesh, FSDP2Config())
         # uint8 storage first: float-packed 4-bit weights would count as frozen 16-bit weights.
         with fsdp2_qlora_wrap(model, original, shard_absmax = shard_absmax) as qlora:
             fill_fsdp2_mixed_precision(accelerator)
@@ -535,10 +596,7 @@ def install_fsdp2_prepare_hook():
             unify_frozen_dtypes(accelerator, model)
             model = original(accelerator, model, *args, **kwargs)
         if pending is not None:
-            try:
-                finish_shard(model, pending)
-            except Exception:
-                pass  # best-effort: the wrap already succeeded; a leftover chunk is a full-size param
+            _finish_shard(model, mesh, pending)
         if qlora is not None:
             note = "" if qlora["patched"] else f" FSDPParam was not patched: {qlora['reason']}."
             if qlora.get("reverted"):

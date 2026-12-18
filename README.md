@@ -290,9 +290,15 @@ pip install torch-npu==2.10.0.post7
 pip install unsloth_zoo==2026.11.12
 pip install -e . --no-deps
 
-# 3) Ascend Triton backend (Huawei mirror; see the guide for the index URL).
+# 3) Transformers / Triton / Ascend Triton backend (route A version matrix;
+#    the Huawei mirror has the triton-ascend wheel).
+pip install transformers==5.14.1 triton==3.6.0
 pip install triton-ascend==3.6.0.post2 \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+#    (A fresh resolution of unsloth_zoo pulls too-new trl/datasets/pyarrow that require
+#    NumPy >= 2.0, conflicting with triton-ascend's numpy<=1.26.4 pin. If `import unsloth`
+#    fails on that, pin the transitive stack — the validated pins live in
+#    requirements-ascend-routeA.txt and are explained in docs/ascend_installation.md §2.)
 
 # 4) Optional: vLLM + Ascend backend for RL rollouts / fast inference.
 #    Build vllm from source, then install vllm-ascend with --no-deps so it does not

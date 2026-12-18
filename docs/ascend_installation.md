@@ -30,7 +30,7 @@ It is separate from AMD's Ryzen AI NPU support — see the README section "Ascen
 ## 2. Route A installation (pip)
 
 Install the CANN toolkit system-wide first, then the Python stack. Order matters:
-**CPU torch → torch_npu → Unsloth → (optional) vLLM → triton-ascend**.
+**CPU torch → torch_npu → Unsloth → transformers / triton / triton-ascend → (optional) vLLM + vLLM-Ascend**.
 
 ```bash
 # 0) Source the CANN toolkit environment FIRST — a clean shell has none of it, and
@@ -75,7 +75,7 @@ pip install --no-deps \
 ### Post-install self-check
 
 Any failure below means the version matrix is misaligned — roll back to the previous
-stable combination (see §7).
+stable combination (see §8).
 
 ```bash
 python -c "import torch, torch_npu; assert torch.__version__.startswith('2.10'); assert torch_npu.__version__=='2.10.0.post7'; assert torch.npu.is_available()"
@@ -241,7 +241,9 @@ item, not a code regression).
   validated end-to-end, acceptance_rate ≈ 0.27); other families still use the reference
   fallback. The native vLLM GDN speculative end-to-end path is not wired up yet
   (vllm-ascend × vllm version mismatch).
-- **softcap / sparse / MTP** use reference fallbacks. **DPO fused preference loss is
+- **softcap / sparse attention** use reference fallbacks. **Native MTP** uses the
+  `Qwen35MTPHead` for the `qwen3_5` family (see above) and the reference fallback for
+  other families. **DPO fused preference loss is
   enabled on NPU by default** (the `unsloth_zoo` fused-loss torch body, numerically
   correct on 910B3); set `UNSLOTH_FUSED_PREFERENCE_LOSS=0` to fall back to the TRL
   non-fused path. This also affects ORPO / CPO / DPO-v1 (same switch); only DPO was

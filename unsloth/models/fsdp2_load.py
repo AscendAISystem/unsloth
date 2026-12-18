@@ -61,13 +61,11 @@ def _chunk_rows(rows, world, rank):
 
 
 def _npu_available():
-    """Ascend NPU usable in this process (torch_npu imported and torch.npu present). False off NPU, so
-    every NPU branch here is a no-op on CUDA / ROCm / CPU hosts (G5)."""
-    npu = getattr(torch, "npu", None)
-    try:
-        return bool(npu is not None and npu.is_available())
-    except Exception:
-        return False
+    """Ascend NPU usable in this process — the shared `device_type.npu_is_available()` probe, so every
+    NPU branch here agrees with the rest of the library and is a no-op off NPU (G5)."""
+    from ..device_type import npu_is_available
+
+    return npu_is_available()
 
 
 def _npu_fsdp2_route_requested():

@@ -9,10 +9,13 @@
 #   1) torch==2.10.0+cpu from the PyTorch CPU index, then torch-npu:
 #        pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
 #   2) then:  pip install -r requirements-ascend-routeA.txt
+#        (NOTE: this file excludes vllm/vllm-ascend on purpose — they are optional and
+#        must NOT be resolved from PyPI. Install them manually with the source-build +
+#        --no-deps commands below, or from docs/ascend_installation.md §2 step 4.)
 #   3) Unsloth editable:  pip install unsloth_zoo==2026.11.12 && pip install -e . --no-deps
 #
 # fast_inference engine start additionally needs ASCEND_CUSTOM_OPP_PATH registered — run
-# scripts/ascend_env.sh (or the export block in docs/ascend_installation.md §6) before loading.
+# scripts/ascend_env.sh (see docs/ascend_installation.md §6) before loading.
 
 # --- torch / backend (torch itself comes from the CPU PyTorch index, step 1) ---
 torch-npu==2.10.0.post7
@@ -27,15 +30,16 @@ triton-ascend==3.6.0.post2
 unsloth_zoo==2026.11.12
 
 # --- fast_inference / RL rollouts (vLLM + vLLM-Ascend) ---
-# vllm 0.30.0 must be built from source (the PyPI wheel hard-pins torch==2.13.0 and would
-# overwrite torch_npu's torch):
+# Optional. Deliberately NOT active in `pip install -r`: a plain `vllm==0.30.0` line
+# would make pip resolve the PyPI wheel, which hard-pins torch==2.13.0 and would
+# overwrite the torch_npu torch from step 1. Install both manually:
 #   VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.0 \
 #     pip install -v --no-binary vllm "vllm==0.30.0" --extra-index-url https://download.pytorch.org/whl/cpu/
-# vllm-ascend is installed with --no-deps so it cannot re-resolve vllm/torch from PyPI:
 #   pip install --no-deps --extra-index-url https://download.pytorch.org/whl/cpu/ \
 #     --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi "vllm-ascend==0.30.0"
-vllm==0.30.0
-vllm-ascend==0.30.0
+# (see docs/ascend_installation.md §2 step 4 for the full rationale).
+# vllm==0.30.0
+# vllm-ascend==0.30.0
 
 # --- transitive pins (fresh resolution otherwise conflicts with numpy<=1.26.4) ---
 numpy==1.26.4

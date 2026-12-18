@@ -6364,12 +6364,29 @@ def _world_mesh():
         raise RuntimeError(
             "Unsloth: sharded loading needs an initialized process group (torchrun) or a mesh."
         )
+    return init_device_mesh(
+        _mesh_device_type(), (dist.get_world_size(),), mesh_dim_names = ("tp",)
+    )
+
+
+def _mesh_device_type():
+    """Device type for the sharded-load mesh: the run's selected device (`get_device_type`), not a raw
+    `torch.npu` probe, so a dual CUDA+NPU host keeps its native CUDA route (`_gpu_init` dual-host guard)."""
+    try:
+        from ..device_type import get_device_type
+
+        kind = get_device_type()
+    except Exception:
+        kind = None
+    if kind == "npu":
+        return "npu"
+    if kind in ("cuda", "hip"):
+        return "cuda"
+    # Off the accelerated backends (or the probe raised): fall back to the raw probes as before.
     npu = getattr(torch, "npu", None)
     if npu is not None and getattr(npu, "is_available", lambda: False)():
-        device_type = "npu"
-    else:
-        device_type = "cuda" if torch.cuda.is_available() else "cpu"
-    return init_device_mesh(device_type, (dist.get_world_size(),), mesh_dim_names = ("tp",))
+        return "npu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 @contextlib.contextmanager
