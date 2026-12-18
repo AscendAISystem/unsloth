@@ -29,6 +29,15 @@ triton-ascend==3.6.0.post2
 # --- unsloth runtime deps ---
 unsloth_zoo==2026.11.12
 
+# --- unsloth's own runtime deps that `pip install -e . --no-deps` skips (studio / CLI entry points) ---
+# `unsloth train` / `studio` need structlog on their import chain; json5/nest-asyncio are studio runtime
+# imports; unsloth pins typer<0.29 (a too-new typer imports pydantic and breaks its CLI arg surface).
+# Floors mirror pyproject.toml's install_requires; resolved versions captured in the pip freeze below.
+structlog==26.1.0
+json5==0.10.0
+nest-asyncio==1.6.0
+typer==0.27.3
+
 # --- fast_inference / RL rollouts (vLLM + vLLM-Ascend) ---
 # Optional. Deliberately NOT active in `pip install -r`: a plain `vllm==0.30.0` line
 # would make pip resolve the PyPI wheel, which hard-pins torch==2.13.0 and would
