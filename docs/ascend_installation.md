@@ -201,10 +201,18 @@ registration and GDN patch — see §6).
 The route A matrix applies a **conditional GatedDeltaNet (Qwen3.5) patch** to
 `vllm-ascend==0.30.0` in `site-packages` (backups under `/tmp/routeA_*_backup.*`).
 
-> **⚠️ The GDN patch must be re-applied after every `vllm-ascend` reinstall.** There is
-> no automated re-apply in this release; if the patch is missing, Qwen3.5 GDN features
-> may fall back or fail. The current `fla_npu` (26.7.0.dev0) lacks `causal_conv1d_fn`;
-> GDN is not required for the validated dense/MoE paths.
+> **⚠️ The GDN patch must be re-applied after every `vllm-ascend` reinstall.** Re-apply
+> it (idempotent) with:
+> ```bash
+> source scripts/ascend_env.sh --apply-gdn   # re-patch, then verify
+> ```
+> or, if you prefer to patch before sourcing the env:
+> ```bash
+> python3 scripts/ascend_gdn_repatch.py     # uses the installed vllm_ascend package
+> ```
+> `source scripts/ascend_env.sh --check` reports whether the guard is present. The
+> current `fla_npu` (26.7.0.dev0) lacks `causal_conv1d_fn`; GDN is not required for the
+> validated dense/MoE paths.
 
 ### vLLM-Ascend custom ops and `fast_inference`
 

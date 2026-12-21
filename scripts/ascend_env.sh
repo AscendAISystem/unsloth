@@ -9,12 +9,20 @@
 # Usage:
 #   source scripts/ascend_env.sh            # in a bash/zsh shell before running python
 #   source scripts/ascend_env.sh --check    # report-only, exit 1 if anything is broken
+#   source scripts/ascend_env.sh --apply-gdn  # re-apply the GDN guard first, then check
 #
 # Idempotent: safe to source multiple times. Only exports env vars — installs nothing.
 
 set -u
 ASCEND_ENV_CHECK=0
-if [ "${1:-}" = "--check" ]; then ASCEND_ENV_CHECK=1; fi
+ASCEND_ENV_APPLY_GDN=0
+for _arg in "$@"; do
+    case "$_arg" in
+        --check)      ASCEND_ENV_CHECK=1 ;;
+        --apply-gdn)  ASCEND_ENV_APPLY_GDN=1 ;;
+    esac
+done
+unset _arg
 
 _fail() { printf '[ascend_env] ❌ %s\n' "$1" >&2; ASCEND_ENV_BROKEN=1; }
 _ok()   { printf '[ascend_env] ✔ %s\n' "$1"; }
@@ -61,6 +69,20 @@ unset _VLLM_ASCEND
 # every vllm-ascend reinstall. Marker = the try/except around the causal_conv1d_fn
 # import in vllm_ascend/patch/worker/__init__.py. If missing, warn — not fatal for
 # dense/MoE (GDN only matters for Qwen3.5).
+if [ "$ASCEND_ENV_APPLY_GDN" -eq 1 ]; then
+    # Re-apply the guard before checking. Must locate the script dir via BASH_SOURCE
+    # (not $0) because this file is sourced, not executed.
+    _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    python3 "$_SCRIPT_DIR/ascend_gdn_repatch.py"
+    _GDN_RC=$?
+    unset _SCRIPT_DIR
+    if [ "$_GDN_RC" -eq 0 ]; then
+        _ok "vLLM-Ascend GDN guard re-applied (idempotent)"
+    else
+        _fail "vLLM-Ascend GDN re-apply failed (rc=$_GDN_RC) — see output above"
+    fi
+    unset _GDN_RC
+fi
 if python3 -c 'import vllm_ascend.patch.worker as w, inspect; src=inspect.getsource(w); assert "causal_conv1d_fn" in src and "try" in src and "except" in src, "no guarded GDN block"' >/dev/null 2>&1; then
     _ok "vLLM-Ascend GDN guarded patch present (re-applied)"
 else
