@@ -47,7 +47,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 #    echo "$LD_LIBRARY_PATH" | tr ':' '\n' | grep -q '/usr/local/Ascend' || echo "CANN not sourced"
 
 # 1) CPU-only torch first (PyPI has cp311 aarch64 wheels). torch-npu comes from the
-#    requirements file in step 3, pinned alongside the rest of the matrix.
+#    requirements file in step 2, pinned alongside the rest of the matrix.
 pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
 
 # 2) Transformers / triton / triton-ascend + torch-npu + unsloth_zoo + runtime extras +
@@ -85,12 +85,16 @@ pip install --no-deps \
 ### Post-install self-check
 
 Any failure below means the version matrix is misaligned — roll back to the previous
-stable combination (see §8).
+stable combination (see §8). (The two vllm lines are only mandatory if you installed
+fast_inference / vLLM-Ascend per step 4; a plain route-A install skips them.)
 
 ```bash
 python -c "import torch, torch_npu; assert torch.__version__.startswith('2.10'); assert torch_npu.__version__=='2.10.0.post7'; assert torch.npu.is_available()"
 python -c "import unsloth; from unsloth import FastLanguageModel; print('unsloth import ok')"
 python -c "import unsloth_cli, structlog, json5, nest_asyncio, typer, pydantic; print('cli/studio runtime extras ok')"
+# Only if you installed fast_inference / vLLM-Ascend (route A step 4, optional) — the
+# plain route-A install above does NOT include vllm/vllm-ascend, so these two will
+# legitimately fail if you skipped step 4:
 python -c "import vllm; from vllm.sampling_params import SamplingParams; sp=SamplingParams(temperature=0.7,top_p=0.9); assert sp.temperature==0.7"
 python -c "import vllm_ascend; print('vllm-ascend ok')"
 pip check
@@ -272,6 +276,14 @@ item, not a code regression).
 - **Vision training is fully eager** (`UNSLOTH_COMPILE_DISABLE=1`).
 - **Context-parallel long sequences are slow** (full logits gather per step over HCCL,
   ~30 s/step at 8K seq).
+- **fast_inference is experimental.** It requires the route-A version matrix and
+  `enforce_eager=True`; degraded/repeated output was observed and a repetition guard
+  (repetition_penalty=1.2) was added and tested, but output semantics are **not yet
+  canonical** (e.g. generic phrasing such as "I'm sorry for the inconvenience…").
+- **Diffusion LM (LLaDA-8B) is functional only.** Its sampling verification asserts
+  output length + printable characters; output **semantics are not ground-truth
+  validated** (observed unusual phrasing such as "Bailing. How can I assist you today?").
+- **Validated on 910B3 (A2) only — A3/A5 NPUs were not executed.**
 
 ---
 
@@ -282,7 +294,10 @@ pip install torch-npu==2.10.0.post2 transformers==5.12.0 triton==3.5.0 triton-as
 pip uninstall -y vllm vllm-ascend torchaudio
 ```
 
-If you installed the `ascend` extra from `pyproject.toml`, you can also remove it with:
+> Note: there is no `unsloth[ascend]` extras entry in `pyproject.toml` — that extra is
+> intentionally absent so a stray `pip install unsloth[ascend]` fails loudly instead of
+> pulling unverified versions. Route A is installed exclusively via the pinned
+> requirements file above. To uninstall the Ascend runtime afterwards:
 
 ```bash
 pip uninstall -y torch-npu triton-ascend

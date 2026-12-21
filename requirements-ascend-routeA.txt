@@ -1,18 +1,20 @@
 # Ascend NPU (Huawei) — route A validated version matrix (fast_inference / vLLM-Ascend capable)
 #
-# Source of truth: this host's validated runtime (reports/phase4_test_results/_shared/pip_freeze.txt,
-# 20261214). A fresh resolution of unsloth_zoo pulls pyarrow/trl/datasets too new for the
-# triton-ascend numpy<=1.26.4 pin — pin the transitives below to the validated combo.
+# Source of truth: the clean-install verified runtime (2026-12-18; raw freeze under
+# reports/适配review/clean_install_verify_v2/venv4/pip_freeze.txt). A fresh resolution
+# of unsloth_zoo pulls pyarrow/trl/datasets too new for the triton-ascend numpy<=1.26.4
+# pin — pin the transitives below to the validated combo.
 #
 # Install order matters (see docs/ascend_installation.md):
 #   0) source /usr/local/Ascend/ascend-toolkit/set_env.sh
-#   1) torch==2.10.0+cpu from the PyTorch CPU index, then torch-npu:
+#   1) torch==2.10.0+cpu from the PyTorch CPU index:
 #        pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+#        (torch-npu itself comes from this file below, installed in step 2)
 #   2) then:  pip install -r requirements-ascend-routeA.txt
 #        (NOTE: this file excludes vllm/vllm-ascend on purpose — they are optional and
 #        must NOT be resolved from PyPI. Install them manually with the source-build +
 #        --no-deps commands below, or from docs/ascend_installation.md §2 step 4.)
-#   3) Unsloth editable:  pip install unsloth_zoo==2026.11.12 && pip install -e . --no-deps
+#   3) Unsloth editable:  pip install -e . --no-deps  (unsloth_zoo already installed in step 2)
 #
 # fast_inference engine start additionally needs ASCEND_CUSTOM_OPP_PATH registered — run
 # scripts/ascend_env.sh (see docs/ascend_installation.md §6) before loading.
@@ -33,7 +35,8 @@ unsloth_zoo==2026.11.12
 # `unsloth train` / `studio` need structlog on their import chain; json5/nest-asyncio are studio runtime
 # imports; unsloth pins typer<0.29 (a too-new typer pulls pydantic and breaks its CLI arg surface);
 # `unsloth_cli/config.py` imports pydantic directly (a base install_requires dep, skipped by --no-deps).
-# Floors mirror pyproject.toml's install_requires; resolved versions captured in the pip freeze below.
+# Floors mirror pyproject.toml's install_requires; resolved versions captured in the
+# clean-install freeze (reports/适配review/clean_install_verify_v2/venv4/pip_freeze.txt).
 structlog==26.1.0
 json5==0.10.0
 nest-asyncio==1.6.0
